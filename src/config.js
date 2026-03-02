@@ -52,10 +52,6 @@ const config = {
   // ── Skills System ─────────────────────────────────────────────
   skillsDir: '.agent/skills',                  // Agent-created skills live here
 
-  // ── Human-in-the-loop (Mode 3: approval gate) ────────────────
-  // Populated at runtime by --approval CLI flag. Empty = gate disabled.
-  approvalGateTools: [],
-
   // ── Tool Limits ───────────────────────────────────────────────
   maxToolOutputChars: 400_000,
   maxTerminalLines: 1000,

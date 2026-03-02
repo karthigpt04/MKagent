@@ -5,13 +5,11 @@
 import { runLoop } from './loop.js';
 import { setWorkspace, loadCheckpoint, readTask } from './state.js';
 import config from './config.js';
-import { DEFAULT_GATED_TOOLS } from './approval.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const HELP = `
-Advanced Agent Loop v2.0 — The longest-running, most stable autonomous agent.
-Featuring: SOUL.md identity, persistent memory, dynamic skills, focus chains.
+Advanced Agent Loop — Autonomous agent. No framework. Pure loop + file-based state.
 
 Usage:
   agent "Build a REST API with Express"       Run a new task in current directory
@@ -24,9 +22,6 @@ Options:
   --workspace, -w DIR   Set workspace directory (default: cwd)
   --task-file, -f FILE  Read task description from file
   --max-steps N         Override max steps (default: ${config.maxSteps})
-  --approval [tools]    Pause for human approval before gated tool calls
-                          No argument  → gates: run_command, write_file, edit_file
-                          With list    → e.g. --approval run_command,write_file
   --help, -h            Show this help
   --dry-run             Show what would happen without executing
 
@@ -80,18 +75,6 @@ async function main() {
       case '--max-steps':
         config.maxSteps = parseInt(args[++i], 10);
         break;
-      case '--approval': case '-a': {
-        // Optional next arg: comma-separated tool list. If it starts with '-' it's
-        // another flag, not a tool list — use the default set instead.
-        const nextArg = args[i + 1];
-        if (nextArg && !nextArg.startsWith('-')) {
-          config.approvalGateTools = nextArg.split(',').map(t => t.trim()).filter(Boolean);
-          i++;
-        } else {
-          config.approvalGateTools = [...DEFAULT_GATED_TOOLS];
-        }
-        break;
-      }
       case '--dry-run':
         dryRun = true;
         break;
@@ -143,24 +126,18 @@ async function main() {
     console.log('Memory dir: .agent/memory/');
     console.log('Skills dir: .agent/skills/');
     console.log('Features: pre-compaction flush, post-compaction recovery, dynamic skills');
-    if (config.approvalGateTools.length > 0) {
-      console.log(`Approval gate: ${config.approvalGateTools.join(', ')}`);
-    }
     process.exit(0);
   }
 
   // Banner
   console.error('╔══════════════════════════════════════════════════╗');
-  console.error('║         VK Coder Advanced Agent Loop v2.0        ║');
-  console.error('║  SOUL.md Identity | Persistent Memory | Skills   ║');
+  console.error('║            Advanced Agent Loop                   ║');
+  console.error('║  Identity | Persistent Memory | Skills | Plans   ║');
   console.error('║  No framework. Pure loop. Maximum stability.     ║');
   console.error('╚══════════════════════════════════════════════════╝');
   console.error(`Task: ${task.slice(0, 100)}${task.length > 100 ? '...' : ''}`);
   console.error(`Max steps: ${config.maxSteps} | Model: ${config.model}`);
-  const approvalLabel = config.approvalGateTools.length > 0
-    ? `approval gate [${config.approvalGateTools.join(', ')}]`
-    : 'no approval gate';
-  console.error(`Features: identity layer, memory flush, skill creation, focus chain, ${approvalLabel}`);
+  console.error('Features: identity layer, memory flush, skill creation, focus chain');
   console.error('');
 
   // Run

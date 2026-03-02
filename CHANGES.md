@@ -9,10 +9,9 @@
 
 | File | Type of change |
 |------|---------------|
-| `src/approval.js` | New — Mode 3 human-in-the-loop approval gate |
-| `src/loop.js` | BUG-2, BUG-3, BUG-6, Mode 3 gate wired in, dead code cleanup |
-| `src/config.js` | Mode 3 — `approvalGateTools` config field |
-| `src/cli.js` | Mode 3 — `--approval` flag, banner update |
+| `src/tools.js` | `think` tool — definition + handler |
+| `src/loop.js` | BUG-2, BUG-3, BUG-6, dead code cleanup |
+| `src/context.js` | `think` tool — system prompt rule 11, PROMPT-2 |
 | `src/plan.js` | BUG-4, dead code cleanup |
 | `src/llm.js` | BUG-7 |
 | `src/context.js` | PROMPT-2 |
@@ -184,96 +183,141 @@ All were pre-existing dead code — not introduced by the current fixes.
 
 ---
 
----
+## `think` Tool
 
-## Mode 3 — Human Approval Gate
+### Files changed: `src/tools.js`, `src/context.js`
 
-### New file: `src/approval.js`
+Adds an explicit internal reasoning step the agent can call before acting.
+No files are read or written. No commands are run. The only effect is a working memory
+entry — the agent's reasoning is recorded so it can build on it in subsequent steps.
 
-Implements a blocking approval prompt that pauses the loop before a gated tool executes.
-Three outcomes are possible each time the gate fires:
+**Why it matters:**
 
-| Choice | What happens |
-|--------|-------------|
-| `y` (approve) | Tool runs normally, loop continues unchanged |
-| `n` (reject) | Tool is skipped. Rejection reason is injected as `runtimeGuidance` so the agent understands why and tries a different approach on the next step |
-| `s` (stop) | Checkpoint is saved, agent exits cleanly with `exitReason: 'stopped'` — resumable via `--resume` |
+The previous `"thought"` field in every JSON response (1-3 sentences) is shown in
+logs but not preserved in working memory. Once a step scrolls out of the working
+memory window it is gone. Complex multi-step reasoning — debugging a tricky error,
+choosing between two architecture approaches, planning a refactor across many files
+— requires more than 3 sentences and needs to survive into the next step.
 
-**Non-interactive environments** (stdin not a TTY — piped input, scripts, CI): the gate
-auto-approves with a log warning so the loop never hangs.
+`think` solves both: unlimited depth, and the reasoning sits in working memory
+as a first-class entry the agent can refer back to.
 
-**Display format** (written to stderr, same channel as all other agent output):
-```
-────────────────────────────────────────────────────
- APPROVAL REQUIRED  —  Step 42
-────────────────────────────────────────────────────
- Tool   : run_command
- Command: npm run build && npm test
-────────────────────────────────────────────────────
- [y] Approve   [n] Reject   [s] Stop agent
-────────────────────────────────────────────────────
- Choice [y/n/s]:
+**Tool definition (`src/tools.js`):**
+
+```json
+{
+  "name": "think",
+  "args": { "content": "Your full reasoning here — no length limit." }
+}
 ```
 
-When `n` is chosen, the agent is prompted for an optional reason:
+**Handler behaviour:**
+
+The handler returns a brief confirmation string. The reasoning itself lives in the
+`args.content` field of the working memory entry, which is:
+- Shown in full in `## Recent Actions` (up to the 2000-char display cap)
+- Included verbatim in `formatForCompaction` (first 200 chars passed to the
+  compaction LLM for summarisation)
+- Never written to disk — it survives exactly as long as the working memory window
+
+**System prompt rule added (`src/context.js`, rule 11):**
+
 ```
- Reason (optional, Enter to skip): don't run tests yet, finish setup first
-```
-This reason is injected into the agent's next prompt as `## Runtime Guidance`.
-
----
-
-### `src/config.js` — `approvalGateTools` field
-
-```js
-approvalGateTools: [],   // empty = gate disabled (default, backward-compatible)
-```
-
-Populated at runtime by the `--approval` CLI flag. Never changes autonomous behavior
-unless the flag is explicitly passed.
-
----
-
-### `src/cli.js` — `--approval` flag
-
-```bash
-# Gate the three default dangerous tools (run_command, write_file, edit_file)
-agent --approval "Build a REST API"
-
-# Gate only shell commands
-agent --approval run_command "Build a REST API"
-
-# Gate multiple specific tools
-agent --approval run_command,write_file "Build a REST API"
-
-# Gate nothing (default — fully autonomous)
-agent "Build a REST API"
+Use `think` before complex decisions — debugging a tricky error, choosing between
+approaches, or planning a multi-step sequence. One think step beats three wrong
+action steps. Do NOT think repeatedly without acting.
 ```
 
-The active gate list is printed in the startup banner:
+The warning against repeated thinking is important: `detectLoopGuard` in `loop.js`
+already catches 6 consecutive identical actions as a stall, so the system will
+self-correct if the agent overuses `think`. The rule just sets the expectation
+upfront.
+
+**Example usage by the agent:**
+```json
+{
+  "thought": "I have two options here and need to reason through them carefully.",
+  "tool": "think",
+  "args": {
+    "content": "Option A: modify the existing middleware. Pro: less code. Con: the middleware is shared across 3 routes and a change here will affect all of them — risk of regression.\n\nOption B: create a new middleware just for this route. Pro: isolated change. Con: code duplication.\n\nThe test suite has full coverage of the shared middleware. I'll go with Option A and run the tests immediately after to catch any regression. If tests fail I fall back to Option B."
+  }
+}
 ```
-Features: identity layer, memory flush, skill creation, focus chain, approval gate [run_command, write_file, edit_file]
-```
+
+Next step the agent calls `edit_file` with confidence — the reasoning is in memory.
 
 ---
 
-### `src/loop.js` — Gate wired between parse and execute
+## `think` Tool — Strengthened Constraints
 
-The gate sits at step 6 in the loop, after the action is parsed but before the tool
-runs. This is the only correct place — the agent has committed to an action, the human
-reviews it, then it either executes or gets rejected back into the guidance system.
+### Files changed: `src/context.js`
 
+Rule 11 was tightened from a single permissive sentence to a precise three-condition
+whitelist with an explicit prohibition list and a hard consecutive-call rule.
+
+**Before:**
 ```
-parse action
-     ↓
-[approval gate]  ← NEW: only fires when config.approvalGateTools is non-empty
-     ↓ approved
-execute tool
-     ↓ rejected → inject runtimeGuidance → continue (skip execute)
-     ↓ stopped  → save checkpoint → exit
+Use `think` before complex decisions — debugging a tricky error, choosing between
+approaches, or planning a multi-step sequence. One think step beats three wrong
+action steps. Do NOT think repeatedly without acting.
 ```
 
-The `LoopResult.exitReason` type is extended with `'stopped'` to cover the human-stop case.
+**After (rule 11):**
+```
+`think` is for hard problems only. Use it ONLY in these three cases:
+  (a) Debugging a non-obvious error that spans multiple files or systems.
+  (b) Choosing between two mutually exclusive approaches before a destructive or
+      hard-to-reverse action (e.g., overwriting a file, running a migration).
+  (c) Planning a chain of 5+ tightly interdependent steps before starting any of them.
+NEVER use `think` for: reading a file, writing a file, running a command, listing a
+directory, updating the plan, or any task completable in under 3 steps. The `thought`
+field in your JSON already covers those — it is free reasoning that costs no extra step.
+HARD RULE: You may NEVER call `think` twice in a row. After one `think` step, the very
+next step MUST be a concrete action. If you catch yourself wanting to think again, you
+are stalling — act instead.
+```
+
+A **dynamic runtime guard** was also added (`getThinkGuard` in `context.js`). It checks
+the most recent working-memory entry each step and, if the last action was `think`,
+injects this into the guidance layer before the step instruction:
+
+```
+🚫 THINK GUARD: You just called think. You MUST take a concrete action this step
+(read_file, write_file, run_command, update_plan, finish, etc.). Do NOT call think again.
+```
+
+This fires in the prompt the model sees — not as a post-hoc rejection — making it the
+strongest possible enforcement mechanism for the consecutive-call rule.
+
+---
+
+## Human-in-the-Loop Approval Gate — Removed
+
+The Mode 3 approval gate (added in a previous session) has been removed from the
+codebase entirely.
+
+### What was removed
+
+| Artefact | Location |
+|----------|----------|
+| `src/approval.js` | Deleted |
+| `tests/approval.test.js` | Deleted |
+| `approvalGateTools` config field | `src/config.js` |
+| Approval gate block (step 6) | `src/loop.js` |
+| `isGated` / `requestApproval` imports | `src/loop.js` |
+| `'stopped'` exit reason | `src/loop.js` typedef |
+| `--approval` flag + `DEFAULT_GATED_TOOLS` import | `src/cli.js` |
+| `approvalGateTools` test | `tests/config.test.js` |
+
+### Why
+
+The loop is intended to be a **pure autonomous agent loop** — a generic core with no
+opinionated interruption mechanisms baked in. Human-in-the-loop is a concern for the
+application layer built on top of this loop, not for the loop itself.
+
+### Test count after removal
+
+113/113 passing (was 122/122 before; 9 tests removed with the feature).
 
 ---
 

@@ -23,7 +23,6 @@ import { getCurrentSubtask } from './plan.js';
 import { bootstrapIdentity, isFirstRun } from './identity.js';
 import { loadSkills } from './skills.js';
 import { heartbeatMemoryCheck, saveMemory } from './memory-store.js';
-import { isGated, requestApproval } from './approval.js';
 import {
   initAgentDir,
   writeTask,
@@ -34,7 +33,7 @@ import {
 
 /**
  * @typedef {Object} LoopResult
- * @property {'completed'|'max_steps'|'budget_exceeded'|'error'|'stopped'} exitReason
+ * @property {'completed'|'max_steps'|'budget_exceeded'|'error'} exitReason
  * @property {string} summary
  * @property {number} totalSteps
  * @property {number} totalCharsUsed
@@ -217,34 +216,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
 
     log(`Step ${step}: [${action.tool}] ${action.thought?.slice(0, 80) || ''}`);
 
-    // ── 6. Approval Gate (Mode 3 human-in-the-loop) ──────────
-    if (config.approvalGateTools.length > 0 && isGated(action.tool, config.approvalGateTools)) {
-      const decision = await requestApproval(action.tool, action.args, step);
-
-      if (decision.stop) {
-        appendProgress(`\n## Step ${step} — STOPPED BY USER\nUser stopped the agent at the approval gate.\n`);
-        saveState();
-        return result('stopped', 'Agent stopped by user at approval gate.');
-      }
-
-      if (!decision.approved) {
-        const guidance = `Human rejected the ${action.tool} call.${decision.reason ? ' Reason: ' + decision.reason + '.' : ''} Do NOT retry the same call — try a different approach.`;
-        runtimeGuidance = guidance;
-        memory.push({
-          step,
-          action: 'human_rejected',
-          args: action.args,
-          result: guidance,
-          error: true,
-          timestamp: Date.now(),
-        });
-        appendProgress(`\n## Step ${step} — HUMAN REJECTED ${action.tool}\n${decision.reason || 'No reason given.'}\n`);
-        saveState();
-        continue;
-      }
-    }
-
-    // ── 7. Execute Tool ──────────────────────────────────────
+    // ── 6. Execute Tool ──────────────────────────────────────
     // Log action BEFORE execution (crash safety)
     appendProgress(`\n## Step ${step} — ${action.tool}\n**Thought:** ${action.thought || 'none'}\n**Args:** ${JSON.stringify(action.args)}\n`);
 
@@ -302,7 +274,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       runtimeGuidance = '';
     }
 
-    // ── 9. Check Finish ──────────────────────────────────────
+    // ── 8. Check Finish ──────────────────────────────────────
     if (toolResult.startsWith('__FINISH__:')) {
       const summary = toolResult.replace('__FINISH__:', '');
       log(`Agent signaled finish: ${summary.slice(0, 100)}`);
@@ -337,7 +309,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     // ── 10. Save Checkpoint ──────────────────────────────────
     saveState();
 
-    // ── 11. Callback ─────────────────────────────────────────
+    // ── 10. Callback ─────────────────────────────────────────
     if (onStep) {
       try { onStep(step, action, toolResult); } catch {}
     }

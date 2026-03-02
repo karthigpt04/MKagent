@@ -137,6 +137,23 @@ export const TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
+      name: 'think',
+      description: 'Internal reasoning step with no side effects. Use this to reason through a complex problem, weigh options, plan a multi-step sequence, or analyse an error before acting. The content is recorded in working memory so you can build on it in subsequent steps. Use think when the problem is genuinely complex — do NOT use it as a stalling tactic.',
+      parameters: {
+        type: 'object',
+        properties: {
+          content: {
+            type: 'string',
+            description: 'Your reasoning, analysis, or plan. Be thorough — this is your private scratchpad. No files are read or written.',
+          },
+        },
+        required: ['content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'finish',
       description: 'Signal that the task is complete. Provide a summary of what was accomplished.',
       parameters: {
@@ -433,6 +450,12 @@ const TOOL_HANDLERS = {
   add_learning({ note }) {
     appendLearning(note);
     return `Learning recorded: ${note.slice(0, 100)}`;
+  },
+
+  think({ content }) {
+    // No side effects — reasoning is stored in working memory via the args field.
+    // Return a brief confirmation so the loop can record the step cleanly.
+    return `Thought recorded (${String(content || '').length} chars). Proceed with your next action.`;
   },
 
   finish({ summary }) {

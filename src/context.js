@@ -47,6 +47,12 @@ function buildSystemPrompt(identityBlock) {
 8. **Write it down** — If it matters, save it to a file. Mental notes don't survive compaction.
 9. Use \`save_memory\` to persist important discoveries to your memory system.
 10. Use \`create_skill\` to create reusable tools when you find yourself repeating patterns.
+11. \`think\` is for hard problems only. Use it ONLY in these three cases:
+    (a) Debugging a non-obvious error that spans multiple files or systems — when the root cause is not immediately clear.
+    (b) Choosing between two mutually exclusive approaches before a destructive or hard-to-reverse action (e.g., overwriting a file, running a migration).
+    (c) Planning a chain of 5+ tightly interdependent steps before starting any of them.
+    NEVER use \`think\` for: reading a file, writing a file, running a command, listing a directory, updating the plan, or any task you can complete in under 3 steps. The \`thought\` field in your JSON already covers those cases — it is free reasoning that costs no extra step.
+    HARD RULE: You may NEVER call \`think\` twice in a row. After one \`think\` step, the very next step MUST be a concrete action (read_file, write_file, run_command, update_plan, finish, etc.). If you catch yourself wanting to think again, you are stalling — act instead.
 
 ## Available Tools
 ${JSON.stringify(toolDocs, null, 2)}
@@ -116,6 +122,20 @@ function getStaleFileAlerts() {
   }
 
   return alerts.length > 0 ? '\n## Stale File Alerts\n' + alerts.join('\n') : '';
+}
+
+// ── Think Guard ───────────────────────────────────────────────
+
+/**
+ * Returns a hard warning if the last working-memory entry was `think`.
+ * Prevents the agent from issuing two consecutive think steps.
+ */
+function getThinkGuard(memory) {
+  const recent = memory.getRecent(1);
+  if (recent.length > 0 && recent[0].action === 'think') {
+    return `🚫 THINK GUARD: You just called think. You MUST take a concrete action this step (read_file, write_file, run_command, update_plan, finish, etc.). Do NOT call think again.`;
+  }
+  return '';
 }
 
 // ── Error Pattern Detection ────────────────────────────────────
@@ -232,6 +252,10 @@ export function buildMessages({
   if (preCompactionFlush) {
     sections.push(buildFlushPrompt());
   }
+
+  // Think guard (hard block on consecutive think calls)
+  const thinkGuard = getThinkGuard(memory);
+  if (thinkGuard) sections.push(thinkGuard);
 
   // Error warnings
   const errorWarning = getErrorWarning(consecutiveErrors, lastErrorTool);
