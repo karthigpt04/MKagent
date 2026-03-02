@@ -23,18 +23,18 @@ import { getCurrentSubtask } from './plan.js';
 import { bootstrapIdentity, isFirstRun } from './identity.js';
 import { loadSkills } from './skills.js';
 import { heartbeatMemoryCheck, saveMemory } from './memory-store.js';
+import { isGated, requestApproval } from './approval.js';
 import {
   initAgentDir,
   writeTask,
   appendProgress,
   saveCheckpoint,
   loadCheckpoint,
-  readTask,
 } from './state.js';
 
 /**
  * @typedef {Object} LoopResult
- * @property {'completed'|'max_steps'|'budget_exceeded'|'error'} exitReason
+ * @property {'completed'|'max_steps'|'budget_exceeded'|'error'|'stopped'} exitReason
  * @property {string} summary
  * @property {number} totalSteps
  * @property {number} totalCharsUsed
@@ -136,7 +136,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       shouldCompactByInterval(step, lastCompactionStep, config.compactionIntervalSteps);
 
     if (needsCompaction && memory.getOld().length > 0) {
-      log(`Compacting memory (step ${step})...`);
+      log(`Compacting memory (step ${step}, ${memory.getOld().length} old entries)...`);
       try {
         const oldEntries = memory.getOld();
         const formatted = memory.formatForCompaction(oldEntries);
@@ -207,14 +207,9 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       consecutiveErrors++;
       parseErrorStreak++;
       runtimeGuidance = buildParseRecoveryGuidance(llmResponse.content, err.message, parseErrorStreak);
-      memory.push({
-        step,
-        action: 'parse_error',
-        args: {},
-        result: runtimeGuidance,
-        error: true,
-        timestamp: Date.now(),
-      });
+      // Record a minimal parse-error marker in progress log (no memory push — guidance
+      // is already injected via runtimeGuidance, pushing it to memory too causes the
+      // recovery instruction to appear twice in the next prompt)
       appendProgress(`\n## Step ${step} — PARSE ERROR\n${err.message}\nRaw: ${llmResponse.content.slice(0, 300)}\n`);
       saveState();
       continue;
@@ -222,7 +217,34 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
 
     log(`Step ${step}: [${action.tool}] ${action.thought?.slice(0, 80) || ''}`);
 
-    // ── 6. Execute Tool ──────────────────────────────────────
+    // ── 6. Approval Gate (Mode 3 human-in-the-loop) ──────────
+    if (config.approvalGateTools.length > 0 && isGated(action.tool, config.approvalGateTools)) {
+      const decision = await requestApproval(action.tool, action.args, step);
+
+      if (decision.stop) {
+        appendProgress(`\n## Step ${step} — STOPPED BY USER\nUser stopped the agent at the approval gate.\n`);
+        saveState();
+        return result('stopped', 'Agent stopped by user at approval gate.');
+      }
+
+      if (!decision.approved) {
+        const guidance = `Human rejected the ${action.tool} call.${decision.reason ? ' Reason: ' + decision.reason + '.' : ''} Do NOT retry the same call — try a different approach.`;
+        runtimeGuidance = guidance;
+        memory.push({
+          step,
+          action: 'human_rejected',
+          args: action.args,
+          result: guidance,
+          error: true,
+          timestamp: Date.now(),
+        });
+        appendProgress(`\n## Step ${step} — HUMAN REJECTED ${action.tool}\n${decision.reason || 'No reason given.'}\n`);
+        saveState();
+        continue;
+      }
+    }
+
+    // ── 7. Execute Tool ──────────────────────────────────────
     // Log action BEFORE execution (crash safety)
     appendProgress(`\n## Step ${step} — ${action.tool}\n**Thought:** ${action.thought || 'none'}\n**Args:** ${JSON.stringify(action.args)}\n`);
 
@@ -231,14 +253,12 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     // Log result AFTER execution
     appendProgress(`**Result:** ${toolError ? '❌ ' : ''}${toolResult.slice(0, 500)}\n`);
 
-    // Track skill creation
+    // Track skill creation (createSkill() already calls loadSkills() internally)
     if (action.tool === 'create_skill' && !toolError) {
       skillsCreated++;
-      // Reload skills to pick up the new one
-      loadSkills();
     }
 
-    // ── 7. Record in Memory ──────────────────────────────────
+    // ── 8. Record in Memory ──────────────────────────────────
     memory.push({
       step,
       action: action.tool,
@@ -282,7 +302,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       runtimeGuidance = '';
     }
 
-    // ── 8. Check Finish ──────────────────────────────────────
+    // ── 9. Check Finish ──────────────────────────────────────
     if (toolResult.startsWith('__FINISH__:')) {
       const summary = toolResult.replace('__FINISH__:', '');
       log(`Agent signaled finish: ${summary.slice(0, 100)}`);
@@ -314,10 +334,10 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       }
     }
 
-    // ── 9. Save Checkpoint ───────────────────────────────────
+    // ── 10. Save Checkpoint ──────────────────────────────────
     saveState();
 
-    // ── 10. Callback ─────────────────────────────────────────
+    // ── 11. Callback ─────────────────────────────────────────
     if (onStep) {
       try { onStep(step, action, toolResult); } catch {}
     }

@@ -414,7 +414,7 @@ const TOOL_HANDLERS = {
 
   search_files({ pattern, path: relPath, filePattern }) {
     const dir = path.resolve(getWorkspace(), relPath || '.');
-    let cmd = `grep -rn --include='${filePattern || '*'}' '${pattern.replace(/'/g, "'\\''")}' '${dir}' 2>/dev/null | head -50`;
+    const cmd = `grep -rn --include='${filePattern || '*'}' '${pattern.replace(/'/g, "'\\''")}' '${dir}' 2>/dev/null | head -50`;
     try {
       const output = execSync(cmd, { encoding: 'utf-8', timeout: 10000, maxBuffer: 5 * 1024 * 1024 });
       return output || 'No matches found.';

@@ -52,17 +52,14 @@ function buildSystemPrompt(identityBlock) {
 ${JSON.stringify(toolDocs, null, 2)}
 
 ## Response Format
-Respond with a JSON object containing:
+Output EXACTLY ONE raw JSON object. No prose before or after it. No markdown code fences.
+No explanation outside the object. Required fields:
 - "thought": Brief reasoning about what to do next (1-3 sentences)
-- "tool": The tool name to call
-- "args": The tool arguments object
+- "tool": The exact tool name to call
+- "args": An object with the tool's arguments
 
-Example:
-{
-  "thought": "I need to read the existing config to understand the project structure.",
-  "tool": "read_file",
-  "args": { "path": "package.json" }
-}`;
+Correct output (the entire response must look like this):
+{"thought":"I need to read the existing config to understand the project structure.","tool":"read_file","args":{"path":"package.json"}}`;
 }
 
 // ── Focus Chain ────────────────────────────────────────────────
