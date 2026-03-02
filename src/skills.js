@@ -21,8 +21,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
 import config from './config.js';
 import { getWorkspace } from './state.js';
+
+const nodeRequire = createRequire(import.meta.url);
 
 // ── Skill Registry ─────────────────────────────────────────────
 
@@ -160,15 +164,20 @@ function parseParameters(content) {
 function buildSkillHandler(code, skillName) {
   return (args) => {
     try {
-      // Create a sandboxed context with useful utilities
-      const context = {
+      const workspace = getWorkspace();
+
+      // Create a sandbox context with useful utilities.
+      // Use vm context instead of function params so user code can declare
+      // const fs/path without "already declared" collisions.
+      const sandbox = {
         args,
-        workspace: getWorkspace(),
+        workspace,
         fs,
         path,
+        require: nodeRequire,
         execSync: (cmd, opts = {}) => {
           return execSync(cmd, {
-            cwd: getWorkspace(),
+            cwd: workspace,
             encoding: 'utf-8',
             timeout: 30000,
             maxBuffer: 5 * 1024 * 1024,
@@ -176,20 +185,32 @@ function buildSkillHandler(code, skillName) {
           });
         },
         readFile: (relPath) => {
-          const abs = path.resolve(getWorkspace(), relPath);
+          const abs = path.resolve(workspace, relPath);
           if (!fs.existsSync(abs)) return null;
           return fs.readFileSync(abs, 'utf-8');
         },
         writeFile: (relPath, content) => {
-          const abs = path.resolve(getWorkspace(), relPath);
+          const abs = path.resolve(workspace, relPath);
           fs.mkdirSync(path.dirname(abs), { recursive: true });
           fs.writeFileSync(abs, content, 'utf-8');
         },
+        result: undefined,
       };
 
-      // Execute the skill code with the context
-      const fn = new Function(...Object.keys(context), code);
-      const result = fn(...Object.values(context));
+      const context = vm.createContext(sandbox);
+      const wrapped = `(function(){\n${code}\n})()`;
+      const previousCwd = process.cwd();
+      let result;
+      try {
+        process.chdir(workspace);
+        result = vm.runInContext(wrapped, context, {
+          timeout: 30000,
+          displayErrors: true,
+        });
+      } finally {
+        process.chdir(previousCwd);
+      }
+
       return String(result ?? `Skill "${skillName}" executed successfully.`);
     } catch (err) {
       return `Skill "${skillName}" error: ${err.message}`;

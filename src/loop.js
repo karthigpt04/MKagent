@@ -74,7 +74,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
   // Loop state variables
   let step, totalCharsUsed, consecutiveErrors, lastErrorTool;
   let lastCompactionStep, compactionCount, memoriesFlushed, skillsCreated;
-  let memory, postCompaction;
+  let memory, postCompaction, runtimeGuidance, parseErrorStreak;
 
   if (resume) {
     const cp = loadCheckpoint();
@@ -88,6 +88,8 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     skillsCreated = cp.skillsCreated || 0;
     memory = WorkingMemory.fromJSON(cp.workingMemory || []);
     postCompaction = false;
+    runtimeGuidance = '';
+    parseErrorStreak = 0;
     log(`Resuming from step ${step} (${compactionCount} compactions, ${memoriesFlushed} memories flushed)`);
 
     // Save a memory about the resume event
@@ -107,6 +109,8 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     skillsCreated = 0;
     memory = new WorkingMemory();
     postCompaction = false;
+    runtimeGuidance = '';
+    parseErrorStreak = 0;
     writeTask(task);
     appendProgress(`# Task: ${task}\nStarted: ${new Date().toISOString()}\n`);
     log(`Starting new task: ${task.slice(0, 100)}...`);
@@ -166,6 +170,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       lastErrorTool,
       postCompaction,
       preCompactionFlush: false, // Only true during special flush step
+      runtimeGuidance,
     });
 
     // Clear the post-compaction flag after one use
@@ -196,14 +201,17 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     let action;
     try {
       action = parseAction(llmResponse.content);
+      parseErrorStreak = 0;
     } catch (err) {
       log(`Parse error: ${err.message}`);
       consecutiveErrors++;
+      parseErrorStreak++;
+      runtimeGuidance = buildParseRecoveryGuidance(llmResponse.content, err.message, parseErrorStreak);
       memory.push({
         step,
         action: 'parse_error',
         args: {},
-        result: `Failed to parse your response. Respond with valid JSON: { "thought": "...", "tool": "...", "args": {...} }. Raw: ${llmResponse.content.slice(0, 200)}`,
+        result: runtimeGuidance,
         error: true,
         timestamp: Date.now(),
       });
@@ -244,9 +252,34 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     if (toolError) {
       consecutiveErrors++;
       lastErrorTool = action.tool;
+      const toolAdvice = extractToolGuidance(toolResult);
+      runtimeGuidance = toolAdvice
+        ? `Previous tool call failed (${action.tool}). ${toolAdvice}`
+        : `Previous tool call failed (${action.tool}). Inspect the exact error result and change arguments/tool choice before retrying.`;
     } else {
       consecutiveErrors = 0;
       lastErrorTool = '';
+      if (parseErrorStreak === 0) {
+        runtimeGuidance = '';
+      }
+    }
+
+    const guardMessage = detectLoopGuard(memory, parseErrorStreak);
+    if (guardMessage) {
+      if (runtimeGuidance !== guardMessage) {
+        appendProgress(`\n## Loop Guard\n${guardMessage}\n`);
+        memory.push({
+          step: step + 0.1,
+          action: 'loop_guard',
+          args: {},
+          result: guardMessage,
+          error: false,
+          timestamp: Date.now(),
+        });
+      }
+      runtimeGuidance = guardMessage;
+    } else if (!toolError && parseErrorStreak === 0) {
+      runtimeGuidance = '';
     }
 
     // ── 8. Check Finish ──────────────────────────────────────
@@ -329,18 +362,32 @@ function parseAction(raw) {
     text = codeBlockMatch[1].trim();
   }
 
-  // Try direct JSON parse
+  // Try direct JSON parse first
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch {
-    // Try to find JSON object in the text
-    const jsonMatch = text.match(/\{[\s\S]*"tool"[\s\S]*\}/);
-    if (!jsonMatch) throw new Error('No valid JSON action found in response');
-    try {
-      parsed = JSON.parse(jsonMatch[0]);
-    } catch (e) {
-      throw new Error(`Invalid JSON: ${e.message}`);
+    // Fallback: extract and parse JSON object candidates from mixed text
+    const candidates = extractJsonObjects(text);
+    for (const candidate of candidates) {
+      try {
+        const obj = JSON.parse(candidate);
+        if (obj && typeof obj === 'object' && obj.tool) {
+          parsed = obj;
+          break;
+        }
+      } catch {
+        // keep trying
+      }
+    }
+    if (!parsed) {
+      // Fallback: MiniMax-style XML tool calls
+      const xmlAction = parseMiniMaxToolCall(text);
+      if (xmlAction) {
+        parsed = xmlAction;
+      } else {
+        throw new Error('No valid JSON action found in response');
+      }
     }
   }
 
@@ -351,6 +398,172 @@ function parseAction(raw) {
     tool: parsed.tool,
     args: parsed.args || {},
   };
+}
+
+function parseMiniMaxToolCall(text) {
+  // Supports forms like:
+  // <minimax:tool_call>
+  // <tool name="list_dir"\npath="."/>
+  // </tool>
+  // or self-closed <tool .../>
+  const attrsBlob = extractToolAttrsBlob(text);
+  if (!attrsBlob) return null;
+
+  const attrs = extractXmlAttributes(attrsBlob);
+  const tool = attrs.name || extractLooseXmlAttribute(attrsBlob, 'name');
+  if (!tool) return null;
+
+  delete attrs.name;
+
+  // If args is provided as JSON string, merge it.
+  let args = { ...attrs };
+  const rawArgsAttr = typeof attrs.args === 'string' ? attrs.args : extractLooseXmlAttribute(attrsBlob, 'args');
+  if (typeof rawArgsAttr === 'string') {
+    try {
+      const parsedArgs = JSON.parse(rawArgsAttr);
+      if (parsedArgs && typeof parsedArgs === 'object') {
+        args = { ...attrs, ...parsedArgs };
+      }
+    } catch {
+      // keep raw args string if not valid JSON
+    }
+    delete args.args;
+  }
+
+  const thought = text.split(/<minimax:tool_call>|<tool\s+/i)[0].trim();
+  return { thought, tool, args };
+}
+
+function extractXmlAttributes(blob) {
+  const attrs = {};
+  const re = /(\w+)=(?:"([\s\S]*?)"|'([\s\S]*?)')/g;
+  let match;
+  while ((match = re.exec(blob)) !== null) {
+    const key = match[1];
+    const value = match[2] ?? match[3] ?? '';
+    attrs[key] = value;
+  }
+  return attrs;
+}
+
+function extractToolAttrsBlob(text) {
+  const openIndex = text.search(/<tool\b/i);
+  if (openIndex === -1) return '';
+
+  const selfCloseIndex = text.indexOf('/>', openIndex);
+  const closeTagIndex = text.indexOf('>', openIndex);
+  if (selfCloseIndex !== -1 && (closeTagIndex === -1 || selfCloseIndex < closeTagIndex + 2000)) {
+    return text.slice(openIndex, selfCloseIndex + 2).replace(/^<tool\s*/i, '').replace(/\/>$/, '').trim();
+  }
+
+  if (closeTagIndex === -1) return '';
+  return text.slice(openIndex, closeTagIndex + 1).replace(/^<tool\s*/i, '').replace(/>$/, '').trim();
+}
+
+function extractLooseXmlAttribute(blob, key) {
+  const regex = new RegExp(`${key}\\s*=\\s*(?:"([\\s\\S]*?)"|'([\\s\\S]*?)'|(\\{[\\s\\S]*?\\})(?=\\s+\\w+\\s*=|$))`, 'i');
+  const match = blob.match(regex);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? '').trim() : '';
+}
+
+function buildParseRecoveryGuidance(rawResponse, errorMessage, parseErrorStreak) {
+  const snippet = String(rawResponse || '').slice(0, 280).replace(/\s+/g, ' ').trim();
+  const strict = parseErrorStreak >= 3
+    ? 'You have repeated protocol failures. Do NOT add prose, markdown, or XML. Return exactly one JSON object.'
+    : 'Return one tool action in the required protocol format.';
+
+  return [
+    `Protocol parse failure (${errorMessage}).`,
+    strict,
+    'Accepted format: {"thought":"...","tool":"list_dir","args":{"path":"."}}',
+    `Last response snippet: ${snippet}`,
+  ].join(' ');
+}
+
+function extractToolGuidance(resultText) {
+  const text = String(resultText || '');
+  const hintMatch = text.match(/\[Tool Guidance\][\s\S]*?Hint:\s*(.+)/i);
+  if (hintMatch?.[1]) return hintMatch[1].trim();
+  return '';
+}
+
+function extractJsonObjects(text, maxObjects = 8) {
+  const out = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escape = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}') {
+      if (depth > 0) depth--;
+      if (depth === 0 && start !== -1) {
+        out.push(text.slice(start, i + 1));
+        start = -1;
+        if (out.length >= maxObjects) break;
+      }
+    }
+  }
+
+  return out;
+}
+
+function detectLoopGuard(memory, parseErrorStreak) {
+  if (parseErrorStreak >= 3) {
+    return `Parse recovery mode: produce strict JSON only. Keep output minimal and action-focused until parsing stabilizes.`;
+  }
+
+  const recent = memory.getRecent(12)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed'].includes(e.action));
+
+  if (recent.length < 6) return '';
+
+  const lastAction = recent[recent.length - 1].action;
+  let tailStreak = 1;
+  for (let i = recent.length - 2; i >= 0; i--) {
+    if (recent[i].action === lastAction) tailStreak++;
+    else break;
+  }
+
+  const sameActionTail = recent.slice(-Math.min(6, recent.length));
+  const allSameAction = sameActionTail.every(e => e.action === lastAction);
+  const normalized = sameActionTail.map(e => normalizeResult(e.result));
+  const sameResult = normalized.length >= 4 && normalized.every(r => r === normalized[0]);
+
+  if (tailStreak >= 6 || (allSameAction && sameResult)) {
+    return `Stall detected: repeated \`${lastAction}\` calls with little change. Keep ownership of state, but switch strategy now (different tool, inspect a concrete file, update plan, or verify an output) before repeating \`${lastAction}\` again.`;
+  }
+
+  return '';
+}
+
+function normalizeResult(result) {
+  return String(result || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160)
+    .toLowerCase();
 }
 
 // ── Completion Verification ──────────────────────────────────

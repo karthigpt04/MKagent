@@ -150,6 +150,7 @@ function getErrorWarning(consecutiveErrors, lastErrorTool) {
  * @param {string} opts.lastErrorTool - Last tool that errored
  * @param {boolean} opts.postCompaction - Whether we just recovered from compaction
  * @param {boolean} opts.preCompactionFlush - Whether to inject flush prompt
+ * @param {string} opts.runtimeGuidance - Runtime loop guidance (soft anti-stall hints)
  * @returns {Array<{role:string, content:string}>}
  */
 export function buildMessages({
@@ -159,6 +160,7 @@ export function buildMessages({
   lastErrorTool = '',
   postCompaction = false,
   preCompactionFlush = false,
+  runtimeGuidance = '',
 }) {
   const task = readTask();
   const contextSummary = readContextSummary();
@@ -241,6 +243,11 @@ export function buildMessages({
   // Focus prompt
   const focus = getFocusPrompt(step, currentSubtask);
   if (focus) sections.push(focus);
+
+  // Runtime guidance from loop heuristics (soft, non-blocking)
+  if (runtimeGuidance) {
+    sections.push(`## Runtime Guidance\n${runtimeGuidance}`);
+  }
 
   // Step instruction
   sections.push(`\n---\nStep ${step}/${config.maxSteps}. What's your next action? Respond with JSON: { "thought": "...", "tool": "...", "args": {...} }`);
