@@ -27,9 +27,9 @@ import {
   initAgentDir,
   writeTask,
   appendProgress,
+  appendParseFailure,
   saveCheckpoint,
   loadCheckpoint,
-  readTask,
 } from './state.js';
 
 /**
@@ -136,7 +136,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       shouldCompactByInterval(step, lastCompactionStep, config.compactionIntervalSteps);
 
     if (needsCompaction && memory.getOld().length > 0) {
-      log(`Compacting memory (step ${step})...`);
+      log(`Compacting memory (step ${step}, ${memory.getOld().length} old entries)...`);
       try {
         const oldEntries = memory.getOld();
         const formatted = memory.formatForCompaction(oldEntries);
@@ -208,15 +208,14 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       log(`Parse error: ${err.message}`);
       consecutiveErrors++;
       parseErrorStreak++;
-      runtimeGuidance = buildParseRecoveryGuidance(llmResponse.content, err.message, parseErrorStreak);
-      memory.push({
+      appendParseFailure({
         step,
-        action: 'parse_error',
-        args: {},
-        result: runtimeGuidance,
-        error: true,
-        timestamp: Date.now(),
+        error: err.message,
+        parseErrorStreak,
+        responseChars: String(llmResponse.content || '').length,
+        rawResponse: llmResponse.content || '',
       });
+      runtimeGuidance = buildParseRecoveryGuidance(llmResponse.content, err.message, parseErrorStreak);
       appendProgress(`\n## Step ${step} — PARSE ERROR\n${err.message}\nRaw: ${llmResponse.content.slice(0, 300)}\n`);
       saveState();
       continue;
@@ -236,8 +235,6 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     // Track skill creation
     if (action.tool === 'create_skill' && !toolError) {
       skillsCreated++;
-      // Reload skills to pick up the new one
-      loadSkills();
     }
 
     // ── 7. Record in Memory ──────────────────────────────────

@@ -4,6 +4,9 @@
 
 import config from './config.js';
 
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const RETRY_DELAY_MS = 2000;
+
 /**
  * Send a chat completion request.
  * @param {Array<{role:string, content:string}>} messages
@@ -20,14 +23,21 @@ export async function chatCompletion(messages, opts = {}) {
     stream: false,
   };
 
-  const res = await fetch(url, {
+  const requestOpts = {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${opts.apiKey || config.apiKey}`,
     },
     body: JSON.stringify(body),
-  });
+  };
+
+  let res = await fetch(url, requestOpts);
+
+  if (!res.ok && RETRYABLE_STATUS.has(res.status)) {
+    await new Promise(r => setTimeout(r, RETRY_DELAY_MS));
+    res = await fetch(url, requestOpts);
+  }
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');

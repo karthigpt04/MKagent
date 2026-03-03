@@ -47,22 +47,20 @@ function buildSystemPrompt(identityBlock) {
 8. **Write it down** — If it matters, save it to a file. Mental notes don't survive compaction.
 9. Use \`save_memory\` to persist important discoveries to your memory system.
 10. Use \`create_skill\` to create reusable tools when you find yourself repeating patterns.
+11. \`think\` is for hard problems only. Use it only for: (a) non-obvious multi-file debugging, (b) choosing between mutually exclusive high-risk approaches, or (c) planning a tightly interdependent 5+ step sequence. Never call \`think\` twice in a row.
 
 ## Available Tools
 ${JSON.stringify(toolDocs, null, 2)}
 
 ## Response Format
-Respond with a JSON object containing:
+Output EXACTLY ONE raw JSON object. No prose before or after it. No markdown code fences.
+No explanation outside the object. Required fields:
 - "thought": Brief reasoning about what to do next (1-3 sentences)
-- "tool": The tool name to call
+- "tool": The exact tool name to call
 - "args": The tool arguments object
 
-Example:
-{
-  "thought": "I need to read the existing config to understand the project structure.",
-  "tool": "read_file",
-  "args": { "path": "package.json" }
-}`;
+Correct output (the entire response must look like this):
+{"thought":"I need to read the existing config to understand the project structure.","tool":"read_file","args":{"path":"package.json"}}`;
 }
 
 // ── Focus Chain ────────────────────────────────────────────────
@@ -135,6 +133,14 @@ function getErrorWarning(consecutiveErrors, lastErrorTool) {
   }
 
   return `\n⚠️ ${consecutiveErrors} errors in a row. Double-check your approach.`;
+}
+
+function getThinkGuard(memory) {
+  const recent = memory.getRecent(1);
+  if (recent.length > 0 && recent[0].action === 'think') {
+    return '🚫 THINK GUARD: You just called think. You MUST take a concrete action this step. Do NOT call think again.';
+  }
+  return '';
 }
 
 function getBoundedContextSummary(contextSummary, maxChars = 7000) {
@@ -245,6 +251,9 @@ export function buildMessages({
   if (preCompactionFlush) {
     sections.push(buildFlushPrompt());
   }
+
+  const thinkGuard = getThinkGuard(memory);
+  if (thinkGuard) sections.push(thinkGuard);
 
   // Error warnings
   const errorWarning = getErrorWarning(consecutiveErrors, lastErrorTool);

@@ -137,6 +137,20 @@ export const TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
+      name: 'think',
+      description: 'Internal reasoning step with no side effects. Use this for complex debugging, option evaluation, or multi-step planning before acting.',
+      parameters: {
+        type: 'object',
+        properties: {
+          content: { type: 'string', description: 'Your reasoning text. No files are read/written.' },
+        },
+        required: ['content'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'finish',
       description: 'Signal that the task is complete. Provide a summary of what was accomplished.',
       parameters: {
@@ -414,7 +428,7 @@ const TOOL_HANDLERS = {
 
   search_files({ pattern, path: relPath, filePattern }) {
     const dir = path.resolve(getWorkspace(), relPath || '.');
-    let cmd = `grep -rn --include='${filePattern || '*'}' '${pattern.replace(/'/g, "'\\''")}' '${dir}' 2>/dev/null | head -50`;
+    const cmd = `grep -rn --include='${filePattern || '*'}' '${pattern.replace(/'/g, "'\\''")}' '${dir}' 2>/dev/null | head -50`;
     try {
       const output = execSync(cmd, { encoding: 'utf-8', timeout: 10000, maxBuffer: 5 * 1024 * 1024 });
       return output || 'No matches found.';
@@ -433,6 +447,10 @@ const TOOL_HANDLERS = {
   add_learning({ note }) {
     appendLearning(note);
     return `Learning recorded: ${note.slice(0, 100)}`;
+  },
+
+  think({ content }) {
+    return `Thought recorded (${String(content || '').length} chars). Proceed with next concrete action.`;
   },
 
   finish({ summary }) {
