@@ -137,6 +137,16 @@ function getErrorWarning(consecutiveErrors, lastErrorTool) {
   return `\n⚠️ ${consecutiveErrors} errors in a row. Double-check your approach.`;
 }
 
+function getBoundedContextSummary(contextSummary, maxChars = 7000) {
+  const text = String(contextSummary || '').trim();
+  if (!text) return '';
+  if (text.length <= maxChars) return text;
+
+  const head = text.slice(0, Math.floor(maxChars * 0.7));
+  const tail = text.slice(-Math.floor(maxChars * 0.25));
+  return `${head}\n\n... [summary truncated for context budget] ...\n\n${tail}`;
+}
+
 // ── Main Context Builder ───────────────────────────────────────
 
 /**
@@ -201,7 +211,7 @@ export function buildMessages({
 
   // Context summary (compacted history)
   if (contextSummary) {
-    sections.push(`## Previous Work Summary\n${contextSummary}`);
+    sections.push(`## Previous Work Summary\n${getBoundedContextSummary(contextSummary)}`);
   }
 
   // Learnings

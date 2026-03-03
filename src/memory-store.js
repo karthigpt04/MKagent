@@ -284,6 +284,23 @@ export function extractMemoriesFromEntries(entries) {
       });
     }
 
+    // Save planning and strategic decisions
+    if (entry.action === 'update_plan' && !entry.error) {
+      memories.push({
+        content: `Plan updated at step ${entry.step} (progress/state transition recorded).`,
+        type: 'decision',
+        tags: ['plan', 'decision'],
+      });
+    }
+
+    if (entry.action === 'create_skill' && !entry.error && entry.args?.name) {
+      memories.push({
+        content: `Created reusable skill: ${entry.args.name}`,
+        type: 'decision',
+        tags: ['skill', 'decision', entry.args.name],
+      });
+    }
+
     // Save errors as gotchas
     if (entry.error && entry.action !== 'parse_error') {
       memories.push({
