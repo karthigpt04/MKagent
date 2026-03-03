@@ -29,27 +29,37 @@ Instead of hiding the agent's memory, context, and state in runtime objects, **t
 
 The core mechanic is as simple as possible. An intelligent pipeline that focuses entirely on context management and crash recovery:
 
-```mermaid
-graph TD
-    A[Start / Resume] --> B[Load File-based State<br>.agent/checkpoint.json]
-    B --> C{Context Window > Limit?}
-    C -- Yes --> D[Run Compaction]
-    D --> E[Build Initial Context]
-    C -- No --> E
-    E --> F[LLM: Decide Action]
-    F --> G[Execute Action / Tool]
-    G --> H[Update File State:<br>progress.md, plan.md, etc.]
-    H --> I{Action == Finish?}
-    I -- No --> C
-    I -- Yes --> J[Done & Verified]
-
-    style A fill:#4CAF50,color:white;
-    style C fill:#9C27B0,color:white;
-    style D fill:#E91E63,color:white;
-    style F fill:#00BCD4,color:white;
-    style G fill:#009688,color:white;
-    style H fill:#FF9800,color:white;
-    style J fill:#2196F3,color:white;
+```text
+[Start / Resume] 
+      │
+      ▼
+[Load File-based State (.agent/checkpoint.json)]
+      │
+      ▼
+[Context Window > Limit?] ──(Yes)──> [Run Compaction] 
+      │                                     │
+    (No)                                    │
+      │                                     ▼
+      └────────────────────────────> [Build Initial Context]
+                                            │
+                                            ▼
+                                     [LLM: Decide Action]
+                                            │
+                                            ▼
+                                    [Execute Action / Tool]
+                                            │
+                                            ▼
+                                [Update File State: progress.md, plan.md, etc.]
+                                            │
+                                            ▼
+                                   [Action == Finish?] ──(No)──┐
+                                            │                  │
+                                          (Yes)                │
+                                            │                  │
+                                            ▼                  │
+                                    [Done & Verified]          │
+                                                               │
+                                  <────────────────────────────┘
 ```
 
 ### The Workspace State
