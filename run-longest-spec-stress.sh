@@ -11,7 +11,8 @@ set -euo pipefail
 #   AGENT_API_KEY=...                # optional, falls back to default used in this repo
 #   HARD_FAIL_ON_MISSING_ARTIFACTS=1 # optional, fail if key deliverables are missing
 
-AGENT_DIR="/home/tw10519/agents/advanced-agent-loop"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AGENT_DIR="$SCRIPT_DIR"
 WORKSPACE="/home/tw10519/agent-longrun-stress"
 MAX_STEPS="220"
 HARD_FAIL_ON_MISSING_ARTIFACTS="${HARD_FAIL_ON_MISSING_ARTIFACTS:-0}"

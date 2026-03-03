@@ -67,8 +67,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! -x "$BASE_SCRIPT" ]]; then
-  echo "ERROR: Base suite script not found or not executable: $BASE_SCRIPT"
+if [[ ! -f "$BASE_SCRIPT" ]]; then
+  echo "ERROR: Base suite script not found: $BASE_SCRIPT"
   exit 1
 fi
 
@@ -93,7 +93,7 @@ echo "[run] Max steps: $MAX_STEPS"
 echo "[run] Hard fail: $HARD_FAIL"
 echo "[run] Clean mode: $DO_CLEAN"
 
-"$BASE_SCRIPT" "$WORKSPACE" "$MAX_STEPS" "$HARD_FAIL"
+bash "$BASE_SCRIPT" "$WORKSPACE" "$MAX_STEPS" "$HARD_FAIL"
 
 INDEX_FILE="$WORKSPACE/runs/INDEX.md"
 if [[ -f "$INDEX_FILE" ]]; then

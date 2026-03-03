@@ -6,7 +6,8 @@ set -euo pipefail
 #   AGENT_API_KEY="..." ./run-evolution-suite.sh
 #   ./run-evolution-suite.sh /home/tw10519/agent-evolution-run 20
 
-AGENT_DIR="/home/tw10519/agents/advanced-agent-loop"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AGENT_DIR="$SCRIPT_DIR"
 WORKSPACE="${1:-/home/tw10519/agent-evolution-run}"
 MAX_STEPS="${2:-80}"
 HARD_FAIL_ON_RUN_ERROR="${3:-0}"

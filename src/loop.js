@@ -157,8 +157,6 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         // Cooldown to avoid retrying compaction every single step when upstream is unstable.
         lastCompactionStep = step;
       }
-
-      }
     }
 
     // ── 2. Heartbeat Memory Check ────────────────────────────
