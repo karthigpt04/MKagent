@@ -284,6 +284,27 @@ export function extractMemoriesFromEntries(entries) {
       });
     }
 
+    // Save plan updates (planning/decision events — durable across compaction)
+    if (entry.action === 'update_plan' && !entry.error && entry.args?.content) {
+      // Extract just the first 200 chars of plan content as a decision record
+      const planSnippet = String(entry.args.content).slice(0, 200).replace(/\n+/g, ' ');
+      memories.push({
+        content: `Plan updated at step ${entry.step}: ${planSnippet}`,
+        type: 'decision',
+        tags: ['plan', 'update_plan'],
+      });
+    }
+
+    // Save skill creation (durable: skills persist but creation context should survive compaction)
+    if (entry.action === 'create_skill' && !entry.error && entry.args?.name) {
+      const desc = entry.args.description ? ` — ${String(entry.args.description).slice(0, 150)}` : '';
+      memories.push({
+        content: `Created skill "${entry.args.name}"${desc}`,
+        type: 'decision',
+        tags: ['skill', 'create_skill', entry.args.name],
+      });
+    }
+
     // Save errors as gotchas
     if (entry.error && entry.action !== 'parse_error') {
       memories.push({

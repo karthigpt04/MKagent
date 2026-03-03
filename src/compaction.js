@@ -5,23 +5,33 @@
 //
 // Compaction lifecycle:
 //   1. FLUSH — Save critical memories from working memory to persistent files
-//   2. SUMMARIZE — LLM compresses old steps into structured summary
-//   3. RECOVER — Inject identity + recovery prompt so agent re-orients
+//   2. COMPRESS — Collapse repeated parse_error streaks in the input segment
+//   3. SUMMARIZE — LLM compresses old steps into structured summary (with fallback)
+//   4. RECOVER — Inject identity + recovery prompt so agent re-orients
+//
+// Resilience patterns (OpenClaw/Kilo):
+//   - Deterministic fallback when LLM summarization fails
+//   - Hard summary size cap to prevent re-bloat
+//   - mode=llm|fallback metadata on every written summary
 
 import { chatCompletion } from './llm.js';
 import { readContextSummary, writeContextSummary } from './state.js';
 import { flushMemories } from './memory-store.js';
 import config from './config.js';
 
+// Hard cap on summary size injected back into context — prevents re-bloat
+const MAX_SUMMARY_CHARS = 4000;
+
 const COMPACTION_SYSTEM_PROMPT = `You are a context summarizer for an autonomous coding agent. Your job is to compress the agent's work history into a dense, structured summary that preserves all critical information.
 
 Your summary MUST include these sections:
-1. **Files Changed** — List every file created, modified, or deleted
-2. **Commands Run** — List important commands and their outcomes
-3. **Key Decisions** — Architecture choices, library selections, approach changes
-4. **Current State** — What is working, what is broken, what is partially done
-5. **Learnings** — Important discoveries about the project/codebase
-6. **Where I Left Off** — Exact state of the last subtask being worked on
+1. **Task Anchor** — One-sentence restatement of the overall goal
+2. **Files Changed** — List every file created, modified, or deleted
+3. **Commands Run** — List important commands and their outcomes
+4. **Key Decisions** — Architecture choices, library selections, approach changes
+5. **Current State** — What is working, what is broken, what is partially done
+6. **Learnings** — Important discoveries about the project/codebase
+7. **Where I Left Off** — Exact state of the last subtask being worked on
 
 Rules:
 - Be extremely concise but miss NOTHING important
@@ -30,17 +40,164 @@ Rules:
 - Preserve the SEQUENCE of what happened (order matters)
 - If something was tried and failed, note both the attempt and the failure
 - Include the last thing the agent was doing (for seamless continuation)
-- Output only the structured summary, no preamble`;
+- Output only the structured summary, no preamble
+- Keep total output under 3500 characters`;
+
+// ── Segment Compression ────────────────────────────────────────
+
+/**
+ * Collapse consecutive parse_error (and repeated loop_guard) streaks into
+ * a single summary entry. Reduces LLM input noise before compaction.
+ *
+ * @param {Array} entries - Raw working memory entries
+ * @returns {Array} Compressed entries
+ */
+function compressRawEntries(entries) {
+  const compressed = [];
+  let streakAction = null;
+  let streakCount = 0;
+  let streakStart = null;
+
+  for (const entry of entries) {
+    const isNoise = entry.action === 'parse_error' || entry.action === 'loop_guard';
+
+    if (isNoise && entry.action === streakAction) {
+      // Extend current streak
+      streakCount++;
+    } else {
+      // Flush any pending streak
+      if (streakAction !== null && streakCount > 0) {
+        compressed.push({
+          step: streakStart,
+          action: `${streakAction}_streak`,
+          args: {},
+          result: `[${streakCount} consecutive ${streakAction} entries collapsed]`,
+          error: streakAction === 'parse_error',
+          timestamp: entry.timestamp,
+        });
+        streakAction = null;
+        streakCount = 0;
+        streakStart = null;
+      }
+
+      if (isNoise) {
+        // Start new streak
+        streakAction = entry.action;
+        streakCount = 1;
+        streakStart = entry.step;
+      } else {
+        compressed.push(entry);
+      }
+    }
+  }
+
+  // Flush any trailing streak
+  if (streakAction !== null && streakCount > 0) {
+    compressed.push({
+      step: streakStart,
+      action: `${streakAction}_streak`,
+      args: {},
+      result: `[${streakCount} consecutive ${streakAction} entries collapsed]`,
+      error: streakAction === 'parse_error',
+      timestamp: Date.now(),
+    });
+  }
+
+  return compressed;
+}
+
+/**
+ * Format compressed entries for LLM input (mirrors WorkingMemory.formatForCompaction).
+ *
+ * @param {Array} entries
+ * @returns {string}
+ */
+function formatCompressedEntries(entries) {
+  return entries.map(e => {
+    const argsStr = e.args ? JSON.stringify(e.args).slice(0, 200) : '';
+    const resultStr = (e.result || '').slice(0, 500);
+    return `Step ${e.step}: ${e.action}(${argsStr}) → ${e.error ? 'ERROR: ' : ''}${resultStr}`;
+  }).join('\n');
+}
+
+// ── Deterministic Fallback ─────────────────────────────────────
+
+/**
+ * Build a structured fallback summary from raw entries without LLM.
+ * Kilo/OpenClaw-style: compaction must never completely fail.
+ *
+ * @param {Array} rawEntries
+ * @param {number} fromStep
+ * @param {number} toStep
+ * @param {string|null} existingSummary
+ * @returns {string}
+ */
+function buildFallbackSummary(rawEntries, fromStep, toStep, existingSummary) {
+  const sections = [];
+
+  // Carry forward the task anchor from existing summary if available
+  if (existingSummary) {
+    const anchorMatch = existingSummary.match(/\*\*Task Anchor\*\*[^\n]*\n([^\n]+)/);
+    const anchor = anchorMatch ? anchorMatch[1].trim() : existingSummary.slice(0, 200).split('\n')[0];
+    if (anchor) {
+      sections.push(`## Task Anchor\n${anchor}`);
+    }
+  }
+
+  const filesChanged = new Set();
+  const commandsRun = [];
+  const errors = [];
+  const decisions = [];
+
+  for (const e of rawEntries) {
+    if ((e.action === 'write_file' || e.action === 'edit_file') && !e.error && e.args?.path) {
+      filesChanged.add(e.args.path);
+    }
+    if (e.action === 'run_command' && e.args?.command) {
+      const status = e.error ? 'FAILED' : 'OK';
+      commandsRun.push(`${e.args.command.slice(0, 80)} [${status}]`);
+    }
+    if (e.error && !['parse_error', 'parse_error_streak', 'loop_guard'].includes(e.action)) {
+      errors.push(`${e.action}: ${(e.result || '').slice(0, 150)}`);
+    }
+    if ((e.action === 'update_plan' || e.action === 'add_learning' || e.action === 'create_skill') && !e.error) {
+      const note = e.args?.content || e.args?.note || e.args?.name || '';
+      if (note) decisions.push(`${e.action}: ${String(note).slice(0, 100)}`);
+    }
+  }
+
+  sections.push(`## Files Changed (steps ${fromStep}-${toStep})\n${[...filesChanged].join('\n') || 'none'}`);
+  sections.push(`## Commands Run\n${commandsRun.slice(-10).join('\n') || 'none'}`);
+
+  if (errors.length > 0) {
+    sections.push(`## Errors (unresolved)\n${errors.slice(-5).join('\n')}`);
+  }
+
+  if (decisions.length > 0) {
+    sections.push(`## Key Decisions\n${decisions.join('\n')}`);
+  }
+
+  // Last 3 actions as handoff
+  const lastActions = rawEntries.slice(-3)
+    .map(e => `Step ${e.step}: ${e.action}${e.error ? ' (ERROR)' : ''}`)
+    .join('\n');
+  sections.push(`## Where I Left Off\n${lastActions || 'unknown'}`);
+
+  return sections.join('\n\n');
+}
+
+// ── Main Compaction Entry ──────────────────────────────────────
 
 /**
  * Compact old working memory entries into a summary.
- * Now includes pre-compaction flush and post-compaction metadata.
+ * Includes: pre-compaction flush, segment compression, LLM summarization
+ * with deterministic fallback, and hard size capping.
  *
- * @param {string} formattedOldEntries - Pre-formatted old steps
+ * @param {string} formattedOldEntries - Pre-formatted old steps (fallback input)
  * @param {number} fromStep - First step in the batch
  * @param {number} toStep - Last step in the batch
- * @param {Array} rawOldEntries - Raw memory entries (for flush)
- * @returns {Promise<{summary: string, usage: Object, flushedCount: number}>}
+ * @param {Array} rawOldEntries - Raw memory entries (for flush + compression)
+ * @returns {Promise<{summary: string, usage: Object, flushedCount: number, mode: string}>}
  */
 export async function compactMemory(formattedOldEntries, fromStep, toStep, rawOldEntries = []) {
   // ── Phase 1: Pre-compaction Memory Flush ────────────────────
@@ -49,27 +206,56 @@ export async function compactMemory(formattedOldEntries, fromStep, toStep, rawOl
     flushedCount = flushMemories(rawOldEntries);
   }
 
-  // ── Phase 2: LLM Summarization ──────────────────────────────
+  // ── Phase 2: Compress Segment Input ─────────────────────────
+  // Collapse parse_error / loop_guard streaks before sending to LLM
+  const inputText = rawOldEntries.length > 0
+    ? formatCompressedEntries(compressRawEntries(rawOldEntries))
+    : formattedOldEntries;
+
+  // ── Phase 3: LLM Summarization (with deterministic fallback) ─
   const existingSummary = readContextSummary();
+  let newSummary;
+  let mode;
+  let usage = { prompt_tokens: 0, completion_tokens: 0 };
 
-  const messages = [
-    { role: 'system', content: COMPACTION_SYSTEM_PROMPT },
-    {
-      role: 'user',
-      content: `${existingSummary ? `## Previous Summary (steps before ${fromStep})\n${existingSummary}\n\n---\n\n` : ''}## New Steps to Summarize (steps ${fromStep}-${toStep})\n${formattedOldEntries}\n\n---\n\nProduce a complete, updated summary covering ALL work from step 1 through step ${toStep}. The summary should be a REPLACEMENT for the previous summary, not an addition.`,
-    },
-  ];
+  try {
+    const messages = [
+      { role: 'system', content: COMPACTION_SYSTEM_PROMPT },
+      {
+        role: 'user',
+        content: [
+          existingSummary
+            ? `## Previous Summary (steps before ${fromStep})\n${existingSummary.slice(0, 2000)}\n\n---\n\n`
+            : '',
+          `## New Steps to Summarize (steps ${fromStep}-${toStep})\n${inputText}`,
+          `\n\n---\n\nProduce a complete, updated summary covering ALL work from step 1 through step ${toStep}. `,
+          `The summary should REPLACE the previous summary, not add to it. `,
+          `Keep total output under 3500 characters.`,
+        ].join(''),
+      },
+    ];
 
-  const response = await chatCompletion(messages, { temperature: 0.1 });
+    const response = await chatCompletion(messages, { temperature: 0.1 });
+    newSummary = response.content.trim();
+    usage = response.usage;
+    mode = 'llm';
+  } catch (err) {
+    // LLM failed — deterministic fallback (Kilo/OpenClaw resilience)
+    newSummary = buildFallbackSummary(rawOldEntries, fromStep, toStep, existingSummary);
+    mode = 'fallback';
+  }
 
-  const newSummary = response.content.trim();
+  // ── Phase 4: Hard Size Cap ───────────────────────────────────
+  if (newSummary.length > MAX_SUMMARY_CHARS) {
+    newSummary = newSummary.slice(0, MAX_SUMMARY_CHARS) + '\n... [summary truncated at size limit]';
+  }
 
-  // Write the replacement summary with metadata
+  // Write with mode metadata
   writeContextSummary(
-    `<!-- Compacted at step ${toStep}, ${new Date().toISOString()}, flushed ${flushedCount} memories -->\n${newSummary}`
+    `<!-- Compacted at step ${toStep}, ${new Date().toISOString()}, mode=${mode}, flushed=${flushedCount} -->\n${newSummary}`
   );
 
-  return { summary: newSummary, usage: response.usage, flushedCount };
+  return { summary: newSummary, usage, flushedCount, mode };
 }
 
 /**

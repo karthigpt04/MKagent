@@ -108,6 +108,28 @@ function getFocusPrompt(step, currentSubtask) {
   return `\n🔴 LONG RUN — Step ${step}/${config.maxSteps}. ${task}\nDeep in a long session. Trust your memory files. Check plan.md. Stay on track.`;
 }
 
+// ── Context Summary Bounding ───────────────────────────────────
+
+/**
+ * Inject a bounded slice of the context summary to prevent prompt bloat.
+ * Preserves the head (task anchor, files changed) and tail (where I left off),
+ * inserting a truncation marker in the middle when needed.
+ *
+ * @param {string} summary
+ * @returns {string}
+ */
+const SUMMARY_INJECT_HEAD_CHARS = 800;
+const SUMMARY_INJECT_TAIL_CHARS = 1000;
+const SUMMARY_INJECT_MAX_CHARS = SUMMARY_INJECT_HEAD_CHARS + SUMMARY_INJECT_TAIL_CHARS;
+
+function boundContextSummary(summary) {
+  if (summary.length <= SUMMARY_INJECT_MAX_CHARS) return summary;
+  const head = summary.slice(0, SUMMARY_INJECT_HEAD_CHARS);
+  const tail = summary.slice(-SUMMARY_INJECT_TAIL_CHARS);
+  const skipped = summary.length - SUMMARY_INJECT_HEAD_CHARS - SUMMARY_INJECT_TAIL_CHARS;
+  return `${head}\n\n... [${skipped} chars truncated — see context-summary.md for full history] ...\n\n${tail}`;
+}
+
 // ── Stale File Alerts ──────────────────────────────────────────
 
 function getStaleFileAlerts() {
@@ -216,9 +238,9 @@ export function buildMessages({
   const focusChain = getFocusChainBlock();
   if (focusChain) sections.push(focusChain);
 
-  // Context summary (compacted history)
+  // Context summary (compacted history) — injected with head+tail bounds
   if (contextSummary) {
-    sections.push(`## Previous Work Summary\n${contextSummary}`);
+    sections.push(`## Previous Work Summary\n${boundContextSummary(contextSummary)}`);
   }
 
   // Learnings

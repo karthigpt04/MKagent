@@ -142,8 +142,8 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         const fromStep = oldEntries[0].step;
         const toStep = oldEntries[oldEntries.length - 1].step;
 
-        // Call compactMemory with raw entries for pre-compaction flush
-        const { usage, flushedCount } = await compactMemory(formatted, fromStep, toStep, oldEntries);
+        // Call compactMemory with raw entries for pre-compaction flush + compression
+        const { usage, flushedCount, mode } = await compactMemory(formatted, fromStep, toStep, oldEntries);
         totalCharsUsed += (usage.prompt_tokens || 0) * 4 + (usage.completion_tokens || 0) * 4;
         memory.trimToWindow();
         lastCompactionStep = step;
@@ -151,9 +151,10 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         memoriesFlushed += flushedCount;
         postCompaction = true; // Flag for next context build
 
-        log(`Compacted steps ${fromStep}-${toStep} | flushed ${flushedCount} memories | compaction #${compactionCount}`);
+        log(`Compacted steps ${fromStep}-${toStep} | mode=${mode} | flushed ${flushedCount} memories | compaction #${compactionCount}`);
       } catch (err) {
         log(`Compaction failed: ${err.message} (continuing without compaction)`);
+        lastCompactionStep = step; // cooldown: prevent retry-thrashing every step
       }
     }
 
