@@ -289,7 +289,7 @@ Respond with save_memory to persist your knowledge, then continue with your regu
 function extractSection(markdown, headerText) {
   const lines = markdown.split('\n');
   let capturing = false;
-  let captured = [];
+  const captured = [];
   let headerLevel = 0;
 
   for (const line of lines) {

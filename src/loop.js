@@ -143,7 +143,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         const fromStep = oldEntries[0].step;
         const toStep = oldEntries[oldEntries.length - 1].step;
 
-        // Call compactMemory with raw entries for pre-compaction flush
+        // Call compactMemory with raw entries for pre-compaction flush + compression
         const { usage, flushedCount, mode } = await compactMemory(formatted, fromStep, toStep, oldEntries);
         totalCharsUsed += (usage.prompt_tokens || 0) * 4 + (usage.completion_tokens || 0) * 4;
         memory.trimToWindow();
@@ -151,12 +151,13 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         compactionCount++;
         memoriesFlushed += flushedCount;
         postCompaction = true; // Flag for next context build
-
-        log(`Compacted steps ${fromStep}-${toStep} | flushed ${flushedCount} memories | mode=${mode || 'llm'} | compaction #${compactionCount}`);
+        log(`Compacted steps ${fromStep}-${toStep} | mode=${mode || 'llm'} | flushed ${flushedCount} memories | compaction #${compactionCount}`);
       } catch (err) {
         log(`Compaction failed: ${err.message} (continuing without compaction)`);
         // Cooldown to avoid retrying compaction every single step when upstream is unstable.
         lastCompactionStep = step;
+      }
+
       }
     }
 
@@ -208,6 +209,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       log(`Parse error: ${err.message}`);
       consecutiveErrors++;
       parseErrorStreak++;
+      
       appendParseFailure({
         step,
         error: err.message,
@@ -216,7 +218,11 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         rawResponse: llmResponse.content || '',
       });
       runtimeGuidance = buildParseRecoveryGuidance(llmResponse.content, err.message, parseErrorStreak);
+      // Record a minimal parse-error marker in progress log (no memory push — guidance
+      // is already injected via runtimeGuidance, pushing it to memory too causes the
+      // recovery instruction to appear twice in the next prompt)
       appendProgress(`\n## Step ${step} — PARSE ERROR\n${err.message}\nRaw: ${llmResponse.content.slice(0, 300)}\n`);
+      
       saveState();
       continue;
     }
@@ -232,12 +238,12 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     // Log result AFTER execution
     appendProgress(`**Result:** ${toolError ? '❌ ' : ''}${toolResult.slice(0, 500)}\n`);
 
-    // Track skill creation
+    // Track skill creation (createSkill() already calls loadSkills() internally)
     if (action.tool === 'create_skill' && !toolError) {
       skillsCreated++;
     }
 
-    // ── 7. Record in Memory ──────────────────────────────────
+    // ── 8. Record in Memory ──────────────────────────────────
     memory.push({
       step,
       action: action.tool,
@@ -313,7 +319,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       }
     }
 
-    // ── 9. Save Checkpoint ───────────────────────────────────
+    // ── 10. Save Checkpoint ──────────────────────────────────
     saveState();
 
     // ── 10. Callback ─────────────────────────────────────────

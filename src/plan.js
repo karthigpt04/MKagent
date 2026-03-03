@@ -32,7 +32,7 @@ export function parsePlan() {
   let currentPhase = null;
 
   for (const line of content.split('\n')) {
-    // Phase header: ### Phase 1: Name [STATUS] (exactly 3 hashes)
+    // Phase header: ### Phase 1: Name [STATUS] (exactly 3 hashes — ## is section-level, #### is sub-level)
     const phaseMatch = line.match(/^###\s+(?:Phase\s+\d+:\s*)?(.+?)(?:\s*\[(\w+(?:_\w+)?)\])?\s*$/);
     if (phaseMatch) {
       currentPhase = {

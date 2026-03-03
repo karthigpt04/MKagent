@@ -5,24 +5,30 @@
 //
 // Compaction lifecycle:
 //   1. FLUSH — Save critical memories from working memory to persistent files
-//   2. SUMMARIZE — LLM compresses old steps into structured summary
-//   3. RECOVER — Inject identity + recovery prompt so agent re-orients
+//   2. COMPRESS — Collapse repeated parse_error streaks in the input segment
+//   3. SUMMARIZE — LLM compresses old steps into structured summary (with fallback)
+//   4. RECOVER — Inject identity + recovery prompt so agent re-orients
+//
+// Resilience patterns (OpenClaw/Kilo):
+//   - Deterministic fallback when LLM summarization fails
+//   - Hard summary size cap to prevent re-bloat
+//   - mode=llm|fallback metadata on every written summary
 
 import { chatCompletion } from './llm.js';
-import { readContextSummary, writeContextSummary } from './state.js';
+import { readContextSummary, writeContextSummary, readTask } from './state.js';
 import { flushMemories } from './memory-store.js';
-import { readTask } from './state.js';
 import config from './config.js';
 
 const COMPACTION_SYSTEM_PROMPT = `You are a context summarizer for an autonomous coding agent. Your job is to compress the agent's work history into a dense, structured summary that preserves all critical information.
 
 Your summary MUST include these sections:
-1. **Files Changed** — List every file created, modified, or deleted
-2. **Commands Run** — List important commands and their outcomes
-3. **Key Decisions** — Architecture choices, library selections, approach changes
-4. **Current State** — What is working, what is broken, what is partially done
-5. **Learnings** — Important discoveries about the project/codebase
-6. **Where I Left Off** — Exact state of the last subtask being worked on
+1. **Task Anchor** — One-sentence restatement of the overall goal
+2. **Files Changed** — List every file created, modified, or deleted
+3. **Commands Run** — List important commands and their outcomes
+4. **Key Decisions** — Architecture choices, library selections, approach changes
+5. **Current State** — What is working, what is broken, what is partially done
+6. **Learnings** — Important discoveries about the project/codebase
+7. **Where I Left Off** — Exact state of the last subtask being worked on
 
 Rules:
 - Be concise and prioritize signal over noise
@@ -34,18 +40,19 @@ Rules:
 - Output only the structured summary, no preamble`;
 
 const MAX_PREV_SUMMARY_CHARS = 6000;
-const MAX_FINAL_SUMMARY_CHARS = 12000;
+const MAX_FINAL_SUMMARY_CHARS = 4000;
 const MAX_ENTRY_LINES = 80;
 
 /**
  * Compact old working memory entries into a summary.
- * Now includes pre-compaction flush and post-compaction metadata.
+ * Includes: pre-compaction flush, segment compression, LLM summarization
+ * with deterministic fallback, and hard size capping.
  *
- * @param {string} formattedOldEntries - Pre-formatted old steps
+ * @param {string} formattedOldEntries - Pre-formatted old steps (fallback input)
  * @param {number} fromStep - First step in the batch
  * @param {number} toStep - Last step in the batch
- * @param {Array} rawOldEntries - Raw memory entries (for flush)
- * @returns {Promise<{summary: string, usage: Object, flushedCount: number}>}
+ * @param {Array} rawOldEntries - Raw memory entries (for flush + compression)
+ * @returns {Promise<{summary: string, usage: Object, flushedCount: number, mode: string}>}
  */
 export async function compactMemory(formattedOldEntries, fromStep, toStep, rawOldEntries = []) {
   // ── Phase 1: Pre-compaction Memory Flush ────────────────────
@@ -75,8 +82,8 @@ export async function compactMemory(formattedOldEntries, fromStep, toStep, rawOl
         `## New Segment To Compact (steps ${fromStep}-${toStep})\n${segmentInput}`,
         '## Output Contract',
         '- Return a REPLACEMENT summary for the full run so far.',
-        '- Use these headings exactly: Files Changed, Commands Run, Key Decisions, Current State, Learnings, Where I Left Off.',
-        '- Keep total output under 12000 characters.',
+        '- Use these headings exactly: Task Anchor, Files Changed, Commands Run, Key Decisions, Current State, Learnings, Where I Left Off.',
+        `- Keep total output under ${MAX_FINAL_SUMMARY_CHARS} characters.`,
       ].filter(Boolean).join('\n\n'),
     },
   ];
@@ -240,6 +247,9 @@ function buildDeterministicSummary({ fromStep, toStep, oldEntries, task, previou
   const prev = previousSummary ? `\n## Prior Summary (compressed)\n${trimText(previousSummary, 2400)}\n` : '';
 
   return trimText([
+    '## Task Anchor',
+    trimText(trimTaskAnchor(task).replace(/\n+/g, ' '), 320),
+    '',
     '## Files Changed',
     [...filesChanged].slice(0, 40).map(f => `- ${f}`).join('\n') || '- none recorded',
     '',
@@ -251,7 +261,6 @@ function buildDeterministicSummary({ fromStep, toStep, oldEntries, task, previou
     '',
     '## Current State',
     `- Compacted segment: steps ${fromStep}-${toStep}`,
-    `- Task anchor: ${trimText(trimTaskAnchor(task).replace(/\n+/g, ' '), 320)}`,
     '',
     '## Learnings',
     '- Prefer short, strict JSON actions to avoid protocol drift in long runs.',

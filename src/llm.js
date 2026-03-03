@@ -4,11 +4,13 @@
 
 import config from './config.js';
 
+// Status codes that are safe to retry once (transient server-side issues)
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const RETRY_DELAY_MS = 2000;
 
 /**
  * Send a chat completion request.
+ * Retries once on transient HTTP errors (429, 5xx) before throwing.
  * @param {Array<{role:string, content:string}>} messages
  * @param {Object} opts - Override config for this call
  * @returns {Promise<{content:string, usage:{prompt_tokens:number, completion_tokens:number, total_tokens:number}}>}
@@ -34,6 +36,7 @@ export async function chatCompletion(messages, opts = {}) {
 
   let res = await fetch(url, requestOpts);
 
+  // Single retry for transient errors — avoids killing a long session on a blip
   if (!res.ok && RETRYABLE_STATUS.has(res.status)) {
     await new Promise(r => setTimeout(r, RETRY_DELAY_MS));
     res = await fetch(url, requestOpts);

@@ -9,8 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const HELP = `
-Advanced Agent Loop v2.0 — The longest-running, most stable autonomous agent.
-Featuring: SOUL.md identity, persistent memory, dynamic skills, focus chains.
+Advanced Agent Loop — Autonomous agent. No framework. Pure loop + file-based state.
 
 Usage:
   agent "Build a REST API with Express"       Run a new task in current directory
@@ -132,13 +131,13 @@ async function main() {
 
   // Banner
   console.error('╔══════════════════════════════════════════════════╗');
-  console.error('║         VK Coder Advanced Agent Loop v2.0        ║');
-  console.error('║  SOUL.md Identity | Persistent Memory | Skills   ║');
+  console.error('║            Advanced Agent Loop                   ║');
+  console.error('║  Identity | Persistent Memory | Skills | Plans   ║');
   console.error('║  No framework. Pure loop. Maximum stability.     ║');
   console.error('╚══════════════════════════════════════════════════╝');
   console.error(`Task: ${task.slice(0, 100)}${task.length > 100 ? '...' : ''}`);
   console.error(`Max steps: ${config.maxSteps} | Model: ${config.model}`);
-  console.error(`Features: identity layer, memory flush, skill creation, focus chain`);
+  console.error('Features: identity layer, memory flush, skill creation, focus chain');
   console.error('');
 
   // Run

@@ -109,7 +109,7 @@ function parseSkillFile(content, filePath) {
       handler = buildCommandHandler(cmdTemplate, name);
     } else {
       // Prompt-based skill (template that the agent can reference)
-      handler = (args) => {
+      handler = (_args) => {
         return `Skill "${name}" loaded. Description: ${description}\nUse this knowledge to complete your task.`;
       };
     }
@@ -299,7 +299,7 @@ _Created: ${new Date().toISOString()}_
  */
 export function getSkillToolDefinitions() {
   const defs = [];
-  for (const [name, skill] of loadedSkills) {
+  for (const [_name, skill] of loadedSkills) {
     defs.push({
       type: 'function',
       function: {
@@ -343,7 +343,7 @@ export function isSkillTool(name) {
 export function getSkillsSummary() {
   if (loadedSkills.size === 0) return 'No custom skills loaded.';
   const lines = [];
-  for (const [name, skill] of loadedSkills) {
+  for (const [_name, skill] of loadedSkills) {
     lines.push(`- **${skill.name}**: ${skill.description.slice(0, 100)}`);
   }
   return `${loadedSkills.size} custom skill(s) loaded:\n${lines.join('\n')}`;
