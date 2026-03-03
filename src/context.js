@@ -22,7 +22,6 @@ import { getRecentMemories, getMemorySummary } from './memory-store.js';
 // ── System Prompt ──────────────────────────────────────────────
 
 function buildSystemPrompt(identityBlock) {
-  // Combine all tool definitions (builtin + skills)
   const allTools = [...TOOL_DEFINITIONS, ...getSkillToolDefinitions()];
   const toolDocs = allTools.map(t => ({
     name: t.function.name,
@@ -74,7 +73,6 @@ function getFocusChainBlock() {
   const chain = readFocusChain();
   if (!chain || chain.includes('no focus items set')) return '';
 
-  // Parse checkboxes from focus chain
   const items = chain.split('\n').filter(l => l.match(/^[-*]\s+\[[ xX]\]/));
   if (items.length === 0) return '';
 
@@ -87,7 +85,7 @@ function getFocusChainBlock() {
 // ── Focus Prompts ──────────────────────────────────────────────
 
 function getFocusPrompt(step, currentSubtask) {
-  if (step <= 20) return ''; // Fresh, no reminder needed
+  if (step <= 20) return '';
 
   const task = currentSubtask
     ? `Current subtask: "${currentSubtask.task}" (Phase: ${currentSubtask.phase})`
@@ -110,14 +108,6 @@ function getFocusPrompt(step, currentSubtask) {
 
 // ── Context Summary Bounding ───────────────────────────────────
 
-/**
- * Inject a bounded slice of the context summary to prevent prompt bloat.
- * Preserves the head (task anchor, files changed) and tail (where I left off),
- * inserting a truncation marker in the middle when needed.
- *
- * @param {string} summary
- * @returns {string}
- */
 const SUMMARY_INJECT_HEAD_CHARS = 800;
 const SUMMARY_INJECT_TAIL_CHARS = 1000;
 const SUMMARY_INJECT_MAX_CHARS = SUMMARY_INJECT_HEAD_CHARS + SUMMARY_INJECT_TAIL_CHARS;
@@ -148,14 +138,10 @@ function getStaleFileAlerts() {
 
 // ── Think Guard ───────────────────────────────────────────────
 
-/**
- * Returns a hard warning if the last working-memory entry was `think`.
- * Prevents the agent from issuing two consecutive think steps.
- */
 function getThinkGuard(memory) {
   const recent = memory.getRecent(1);
   if (recent.length > 0 && recent[0].action === 'think') {
-    return `🚫 THINK GUARD: You just called think. You MUST take a concrete action this step (read_file, write_file, run_command, update_plan, finish, etc.). Do NOT call think again.`;
+    return '🚫 THINK GUARD: You just called think. You MUST take a concrete action this step (read_file, write_file, run_command, update_plan, finish, etc.). Do NOT call think again.';
   }
   return '';
 }
@@ -181,16 +167,6 @@ function getErrorWarning(consecutiveErrors, lastErrorTool) {
 /**
  * Build the full messages array for the LLM.
  * 5-layer context assembly: Identity → Knowledge → State → Session → Guidance.
- *
- * @param {Object} opts
- * @param {number} opts.step - Current step number
- * @param {import('./memory.js').WorkingMemory} opts.memory - Working memory
- * @param {number} opts.consecutiveErrors - Error count
- * @param {string} opts.lastErrorTool - Last tool that errored
- * @param {boolean} opts.postCompaction - Whether we just recovered from compaction
- * @param {boolean} opts.preCompactionFlush - Whether to inject flush prompt
- * @param {string} opts.runtimeGuidance - Runtime loop guidance (soft anti-stall hints)
- * @returns {Array<{role:string, content:string}>}
  */
 export function buildMessages({
   step,
@@ -207,92 +183,73 @@ export function buildMessages({
   const planStatus = getPlanStatusSummary();
   const currentSubtask = getCurrentSubtask();
 
-  // ── Layer 1: Identity (always present, survives compaction) ──
   const identityBlock = buildIdentityBlock();
   const systemPrompt = buildSystemPrompt(identityBlock);
 
-  // ── Build user message from structured sections ──────────────
   const sections = [];
 
-  // ── Layer 2: Knowledge ──────────────────────────────────────
-  // Task
+  // Layer 2: Knowledge
   sections.push(`## Your Task\n${task || 'No task specified.'}`);
 
-  // Skills summary
   const skillsStatus = getSkillsSummary();
   if (skillsStatus !== 'No custom skills loaded.') {
     sections.push(`## Custom Skills Available\n${skillsStatus}`);
   }
 
-  // Memory summary
   const memSummary = getMemorySummary();
   if (memSummary !== 'No persistent memories yet.') {
     sections.push(`## Memory Status\n${memSummary}`);
   }
 
-  // ── Layer 3: State ──────────────────────────────────────────
-  // Plan status
+  // Layer 3: State
   sections.push(`## Plan Status\n${planStatus}`);
 
-  // Focus chain (human-set priorities)
   const focusChain = getFocusChainBlock();
   if (focusChain) sections.push(focusChain);
 
-  // Context summary (compacted history) — injected with head+tail bounds
   if (contextSummary) {
     sections.push(`## Previous Work Summary\n${boundContextSummary(contextSummary)}`);
   }
 
-  // Learnings
   if (learnings && learnings.trim() !== '# Learnings\n') {
     const notes = learnings.replace('# Learnings\n', '').trim();
     if (notes) sections.push(`## Key Learnings\n${notes}`);
   }
 
-  // Recent persistent memories (today's log)
   const recentMem = getRecentMemories(3);
   if (recentMem) sections.push(recentMem);
 
-  // ── Layer 4: Session ────────────────────────────────────────
-  // Recent actions (working memory)
+  // Layer 4: Session
   const recentContext = memory.formatForContext();
   if (recentContext) {
     sections.push(`## Recent Actions\n${recentContext}`);
   }
 
-  // Stale file alerts
   const staleAlerts = getStaleFileAlerts();
   if (staleAlerts) sections.push(staleAlerts);
 
-  // ── Layer 5: Guidance ───────────────────────────────────────
-  // Post-compaction recovery prompt
+  // Layer 5: Guidance
   if (postCompaction) {
     sections.push(buildRecoveryPrompt());
   }
 
-  // Pre-compaction flush prompt
   if (preCompactionFlush) {
     sections.push(buildFlushPrompt());
   }
 
-  // Think guard (hard block on consecutive think calls)
   const thinkGuard = getThinkGuard(memory);
   if (thinkGuard) sections.push(thinkGuard);
 
-  // Error warnings
   const errorWarning = getErrorWarning(consecutiveErrors, lastErrorTool);
   if (errorWarning) sections.push(errorWarning);
 
-  // Focus prompt
   const focus = getFocusPrompt(step, currentSubtask);
   if (focus) sections.push(focus);
 
-  // Runtime guidance from loop heuristics (soft, non-blocking)
   if (runtimeGuidance) {
     sections.push(`## Runtime Guidance\n${runtimeGuidance}`);
   }
 
-  // Step instruction
   sections.push(`\n---\nStep ${step}/${config.maxSteps}. What's your next action? Respond with JSON: { "thought": "...", "tool": "...", "args": {...} }`);
 
   return [
@@ -303,19 +260,17 @@ export function buildMessages({
 
 /**
  * Build a verification prompt to double-check completion.
- * Uses recent actions as evidence, not just plan status (plan may be stale).
- * @param {string} taskSummary - What the agent claims it accomplished
- * @param {import('./memory.js').WorkingMemory} memory - Working memory with recent actions
  */
 export function buildVerificationMessages(taskSummary, memory) {
   const task = readTask();
   const planStatus = getPlanStatusSummary();
 
-  // Include recent actions as evidence of actual work done
-  const recentActions = memory ? memory.getRecent(8).map(e => {
-    const resultSnippet = (e.result || '').slice(0, 200);
-    return `- Step ${e.step}: ${e.action}${e.error ? ' (ERROR)' : ''} → ${resultSnippet}`;
-  }).join('\n') : 'No action history available.';
+  const recentActions = memory
+    ? memory.getRecent(8).map(e => {
+      const resultSnippet = (e.result || '').slice(0, 200);
+      return `- Step ${e.step}: ${e.action}${e.error ? ' (ERROR)' : ''} → ${resultSnippet}`;
+    }).join('\n')
+    : 'No action history available.';
 
   return [
     {

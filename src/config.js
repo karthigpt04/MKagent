@@ -39,6 +39,7 @@ const config = {
   taskFile: '.agent/task.md',
   planFile: '.agent/plan.md',
   progressFile: '.agent/progress.md',
+  parseFailuresFile: '.agent/parse-failures.jsonl',
   contextSummaryFile: '.agent/context-summary.md',
   checkpointFile: '.agent/checkpoint.json',
   focusChainFile: '.agent/focus-chain.md',     // Human-editable focus chain

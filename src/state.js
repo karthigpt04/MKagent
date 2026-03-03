@@ -39,6 +39,7 @@ export function initAgentDir() {
     [config.taskFile]: '',
     [config.planFile]: '# Plan\n\n_No plan yet._\n',
     [config.progressFile]: '# Progress Log\n\n',
+    [config.parseFailuresFile]: '',
     [config.contextSummaryFile]: '',
     [config.checkpointFile]: JSON.stringify({
       step: 0,
@@ -112,6 +113,15 @@ export function writeLearnings(content)      { writeText(config.learningsFile, c
 export function appendProgress(entry) {
   const abs = resolve(config.progressFile);
   fs.appendFileSync(abs, entry + '\n', 'utf-8');
+}
+
+export function appendParseFailure(record) {
+  const abs = resolve(config.parseFailuresFile);
+  const payload = {
+    ...record,
+    savedAt: new Date().toISOString(),
+  };
+  fs.appendFileSync(abs, JSON.stringify(payload) + '\n', 'utf-8');
 }
 
 export function appendLearning(note) {

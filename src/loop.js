@@ -27,6 +27,7 @@ import {
   initAgentDir,
   writeTask,
   appendProgress,
+  appendParseFailure,
   saveCheckpoint,
   loadCheckpoint,
 } from './state.js';
@@ -150,11 +151,13 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         compactionCount++;
         memoriesFlushed += flushedCount;
         postCompaction = true; // Flag for next context build
-
-        log(`Compacted steps ${fromStep}-${toStep} | mode=${mode} | flushed ${flushedCount} memories | compaction #${compactionCount}`);
+        log(`Compacted steps ${fromStep}-${toStep} | mode=${mode || 'llm'} | flushed ${flushedCount} memories | compaction #${compactionCount}`);
       } catch (err) {
         log(`Compaction failed: ${err.message} (continuing without compaction)`);
-        lastCompactionStep = step; // cooldown: prevent retry-thrashing every step
+        // Cooldown to avoid retrying compaction every single step when upstream is unstable.
+        lastCompactionStep = step;
+      }
+
       }
     }
 
@@ -206,11 +209,20 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       log(`Parse error: ${err.message}`);
       consecutiveErrors++;
       parseErrorStreak++;
+      
+      appendParseFailure({
+        step,
+        error: err.message,
+        parseErrorStreak,
+        responseChars: String(llmResponse.content || '').length,
+        rawResponse: llmResponse.content || '',
+      });
       runtimeGuidance = buildParseRecoveryGuidance(llmResponse.content, err.message, parseErrorStreak);
       // Record a minimal parse-error marker in progress log (no memory push — guidance
       // is already injected via runtimeGuidance, pushing it to memory too causes the
       // recovery instruction to appear twice in the next prompt)
       appendProgress(`\n## Step ${step} — PARSE ERROR\n${err.message}\nRaw: ${llmResponse.content.slice(0, 300)}\n`);
+      
       saveState();
       continue;
     }

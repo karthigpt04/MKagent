@@ -453,9 +453,7 @@ const TOOL_HANDLERS = {
   },
 
   think({ content }) {
-    // No side effects — reasoning is stored in working memory via the args field.
-    // Return a brief confirmation so the loop can record the step cleanly.
-    return `Thought recorded (${String(content || '').length} chars). Proceed with your next action.`;
+    return `Thought recorded (${String(content || '').length} chars). Proceed with next concrete action.`;
   },
 
   finish({ summary }) {
