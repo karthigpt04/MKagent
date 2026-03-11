@@ -3,7 +3,6 @@
 # 🤖 Advanced Agent Loop
 
 [![Node.js Version](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Pure Loop](https://img.shields.io/badge/Architecture-Pure%20Loop-orange.svg)](#architecture)
 [![No Framework](https://img.shields.io/badge/Dependency-No%20LangGraph-red.svg)](#the-no-framework-philosophy)
 
