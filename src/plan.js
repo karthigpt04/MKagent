@@ -32,7 +32,7 @@ export function parsePlan() {
   let currentPhase = null;
 
   for (const line of content.split('\n')) {
-    // Phase header: ### Phase 1: Name [STATUS] (exactly 3 hashes — ## is section-level, #### is sub-level)
+    // Phase header: ### Phase 1: Name [STATUS]  (exactly 3 hashes — ## is a section, #### is a sub-item)
     const phaseMatch = line.match(/^###\s+(?:Phase\s+\d+:\s*)?(.+?)(?:\s*\[(\w+(?:_\w+)?)\])?\s*$/);
     if (phaseMatch) {
       currentPhase = {
@@ -63,6 +63,7 @@ export function parsePlan() {
   for (const phase of phases) {
     if (phase.items.length === 0) continue;
     if (phase.items.every(i => i.completed)) phase.status = 'completed';
+    else if (phase.items.every(i => i.status === 'blocked')) phase.status = 'blocked';
     else if (phase.items.some(i => i.status === 'in_progress')) phase.status = 'in_progress';
     else if (phase.items.some(i => i.completed)) phase.status = 'in_progress';
   }
@@ -105,8 +106,11 @@ export function getPlanStatusSummary() {
   const { phases, hasPlan } = parsePlan();
   if (!hasPlan) return 'No plan created yet. Create a plan in your first step.';
 
+  const currentIndex = Math.max(0, phases.findIndex(p => p.status === 'in_progress' || p.status === 'pending'));
+  const selected = phases.slice(currentIndex, currentIndex + 2);
+
   const lines = [];
-  for (const phase of phases) {
+  for (const phase of selected) {
     const icon = phase.status === 'completed' ? '✅' : phase.status === 'in_progress' ? '🔄' : '⏳';
     const done = phase.items.filter(i => i.completed).length;
     lines.push(`${icon} ${phase.name} (${done}/${phase.items.length})`);

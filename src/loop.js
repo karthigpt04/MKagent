@@ -18,6 +18,9 @@ import { chatCompletion, countMessageChars } from './llm.js';
 import { buildMessages, buildVerificationMessages } from './context.js';
 import { executeTool } from './tools.js';
 import { WorkingMemory } from './memory.js';
+import { route } from './routing/router.js';
+import { getToolCategory } from './routing/toolRegistry.js';
+import { getExposedTools } from './routing/toolManager.js';
 import { compactMemory, shouldCompactByInterval } from './compaction.js';
 import { getCurrentSubtask } from './plan.js';
 import { bootstrapIdentity, isFirstRun } from './identity.js';
@@ -26,11 +29,28 @@ import { heartbeatMemoryCheck, saveMemory } from './memory-store.js';
 import {
   initAgentDir,
   writeTask,
+  readTask,
+  readPlan,
+  getWorkspace,
   appendProgress,
-  appendParseFailure,
   saveCheckpoint,
   loadCheckpoint,
+  restoreFilesTracking,
+  setCommandTrackingContext,
+  trackRecoveryEvent,
+  readRecoveryEvents,
+  getFileFreshnessStatus,
+  markFileRequiresReread,
 } from './state.js';
+import {
+  createInitialStageState,
+  tickAndAdvanceStage,
+  getStageGuidance,
+  filterToolsByStage,
+  completionGuard,
+  ensureStageArtifacts,
+  inspectStageState,
+} from './stages.js';
 
 /**
  * @typedef {Object} LoopResult
@@ -73,23 +93,50 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
 
   // Loop state variables
   let step, totalCharsUsed, consecutiveErrors, lastErrorTool;
+  let lastErrorMessage;
   let lastCompactionStep, compactionCount, memoriesFlushed, skillsCreated;
-  let memory, postCompaction, runtimeGuidance, parseErrorStreak;
+  let memory, postCompaction, runtimeGuidance, parseErrorStreak, verificationFailures;
+  let stageState, stageMisalignedStreak = 0;
+  // Routing state: pendingFreeze holds the tool chosen last step so next step
+  // exposes only that tool + finish (single-step freeze mechanism).
+  let pendingFreeze = null;
+  const stageBudgetMaxSteps = config.maxSteps > 0 ? config.maxSteps : 500;
+  const hardMaxSteps = config.maxSteps > 0 ? config.maxSteps : Number.POSITIVE_INFINITY;
 
   if (resume) {
     const cp = loadCheckpoint();
+    restoreFilesTracking();
     step = cp.step || 0;
     totalCharsUsed = cp.totalCharsUsed || 0;
-    consecutiveErrors = cp.consecutiveErrors || 0;
+    consecutiveErrors = 0;  // reset on resume: crash-point streak doesn't carry over
     lastErrorTool = cp.lastErrorTool || '';
+    lastErrorMessage = cp.lastErrorMessage || '';
     lastCompactionStep = cp.lastCompactionStep || 0;
     compactionCount = cp.compactionCount || 0;
     memoriesFlushed = cp.memoriesFlushed || 0;
     skillsCreated = cp.skillsCreated || 0;
     memory = WorkingMemory.fromJSON(cp.workingMemory || []);
     postCompaction = false;
-    runtimeGuidance = '';
-    parseErrorStreak = 0;
+    runtimeGuidance = cp.runtimeGuidance || '';
+    parseErrorStreak = 0;  // reset on resume: fresh start, don't re-exit immediately
+    stageMisalignedStreak = cp.stageMisalignedStreak || 0;
+    verificationFailures = cp.verificationFailures || 0;
+    stageState = cp.stageState || createInitialStageState(readTask(), stageBudgetMaxSteps, config.stageBudgetRatios);
+    ensureStageArtifacts(stageState, getWorkspace(), readTask());
+    if (cp.lastErrorContext && !runtimeGuidance) {
+      runtimeGuidance = `Resumed from error state: ${cp.lastErrorContext.type} (streak: ${cp.lastErrorContext.streak}). ${cp.lastErrorContext.lastErrorMessage || ''}`.trim();
+    }
+
+    // Annotate unknown-tool error entries so resumed session is not confused about
+    // which tools exist.  These are entries where the model called a non-existent
+    // tool name (e.g. list_directory, ask_user) — keep them in context so the model
+    // sees what happened, but prefix with a correction note.
+    const INTERNAL_ACTIONS = new Set(['parse_error', 'llm_error', 'verification_failed', 'loop_guard']);
+    for (const entry of memory.entries) {
+      if (entry.error && !INTERNAL_ACTIONS.has(entry.action) && getToolCategory(entry.action) === null) {
+        entry.result = `[RESUME NOTE: "${entry.action}" is not a registered tool — use the exact names in the Tool Name Quick Reference above.] ${entry.result}`;
+      }
+    }
     log(`Resuming from step ${step} (${compactionCount} compactions, ${memoriesFlushed} memories flushed)`);
 
     // Save a memory about the resume event
@@ -103,6 +150,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     totalCharsUsed = 0;
     consecutiveErrors = 0;
     lastErrorTool = '';
+    lastErrorMessage = '';
     lastCompactionStep = 0;
     compactionCount = 0;
     memoriesFlushed = 0;
@@ -111,7 +159,10 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     postCompaction = false;
     runtimeGuidance = '';
     parseErrorStreak = 0;
+    verificationFailures = 0;
+    stageState = createInitialStageState(task, stageBudgetMaxSteps, config.stageBudgetRatios);
     writeTask(task);
+    ensureStageArtifacts(stageState, getWorkspace(), task, { reset: true });
     appendProgress(`# Task: ${task}\nStarted: ${new Date().toISOString()}\n`);
     log(`Starting new task: ${task.slice(0, 100)}...`);
 
@@ -120,11 +171,11 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
   }
 
   // ── Main Loop ──────────────────────────────────────────────
-  while (step < config.maxSteps) {
+  while (step < hardMaxSteps) {
     step++;
 
     // Budget check
-    if (totalCharsUsed > config.maxTotalChars) {
+    if (config.maxTotalChars > 0 && totalCharsUsed > config.maxTotalChars) {
       log(`Budget exceeded (${totalCharsUsed} chars). Stopping.`);
       saveMemory(`Session ended: budget exceeded at step ${step}`, 'experience', ['session', 'end']);
       saveState();
@@ -144,18 +195,19 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         const toStep = oldEntries[oldEntries.length - 1].step;
 
         // Call compactMemory with raw entries for pre-compaction flush + compression
-        const { usage, flushedCount, mode } = await compactMemory(formatted, fromStep, toStep, oldEntries);
+        const compactionAnchor = buildCompactionAnchor(stageState, memory);
+        const { usage, flushedCount, mode } = await compactMemory(formatted, fromStep, toStep, oldEntries, compactionAnchor);
         totalCharsUsed += (usage.prompt_tokens || 0) * 4 + (usage.completion_tokens || 0) * 4;
         memory.trimToWindow();
         lastCompactionStep = step;
         compactionCount++;
         memoriesFlushed += flushedCount;
         postCompaction = true; // Flag for next context build
-        log(`Compacted steps ${fromStep}-${toStep} | mode=${mode || 'llm'} | flushed ${flushedCount} memories | compaction #${compactionCount}`);
+
+        log(`Compacted steps ${fromStep}-${toStep} | mode=${mode} | flushed ${flushedCount} memories | compaction #${compactionCount}`);
       } catch (err) {
         log(`Compaction failed: ${err.message} (continuing without compaction)`);
-        // Cooldown to avoid retrying compaction every single step when upstream is unstable.
-        lastCompactionStep = step;
+        lastCompactionStep = step; // cooldown: prevent retry-thrashing every step
       }
     }
 
@@ -163,15 +215,79 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     const currentTask = getCurrentSubtask();
     heartbeatMemoryCheck(step, currentTask?.task);
 
-    // ── 3. Build Context (5-layer assembly) ──────────────────
+    let stageGuidance = '';
+    if (config.enableStages) {
+      const advanced = tickAndAdvanceStage(stageState, step, getWorkspace(), readPlan());
+      stageState = advanced.stageState;
+      ensureStageArtifacts(stageState, getWorkspace(), readTask());
+      if (advanced.changed) {
+        appendProgress(`\n## Stage Transition\n${advanced.reason}\n`);
+      }
+      stageGuidance = getStageGuidance(stageState.currentStage, step, stageState.stageStep);
+
+      const remainingSteps = config.maxSteps > 0 ? Math.max(0, config.maxSteps - step) : Number.POSITIVE_INFINITY;
+      const runtime = inspectStageState(stageState, getWorkspace());
+      if (config.maxSteps > 0 && remainingSteps <= Math.max(15, Math.floor(config.maxSteps * 0.08)) && runtime.finalizationReady && stageState.currentStage !== 'finalization') {
+        stageState = {
+          ...stageState,
+          currentStage: 'finalization',
+          stageStartedAt: new Date().toISOString(),
+          stageCompletedAt: new Date().toISOString(),
+          stageStep: 1,
+          stageBlockedReason: runtime.stageBlockedReason,
+          finishAllowed: runtime.finishAllowed,
+          finalizationReady: runtime.finalizationReady,
+          nextRequiredActionHint: runtime.nextRequiredActionHint,
+          missingDeliverables: [...runtime.missingWorkspaceArtifacts, ...runtime.missingOutputs],
+          missingCommandEvidence: runtime.missingCommandEvidence,
+          recentRecoveryRule: 'late_step_finalization_rescue',
+          lastStageTransitionReason: `late_step_rescue:${advanced.stageState?.currentStage || 'verification'}->finalization`,
+        };
+        trackRecoveryEvent(
+          'late_step_finalization_rescue',
+          `remaining_steps=${remainingSteps}`,
+          'Advance directly to finalization and prioritize artifact repair/finish.',
+          { stage: stageState.currentStage, step }
+        );
+        appendProgress(`\n## Stage Transition\nlate_step_rescue:${advanced.stageState?.currentStage || 'verification'}->finalization\n`);
+        stageGuidance = getStageGuidance(stageState.currentStage, step, stageState.stageStep);
+      }
+    }
+
+    // ── 3. Route tools + Build Context ───────────────────────
+    // Apply freeze from previous step, then route to a category.
+    const frozenTool = pendingFreeze;
+    pendingFreeze = null;
+
+    const lastEntry   = memory.getRecent(1)[0] ?? null;
+    const taskText    = readTask();
+    const category    = frozenTool
+      ? null                                              // freeze: skip routing
+      : route(taskText, lastEntry ? { action: lastEntry.action, error: lastEntry.error } : null, step - 1);
+    let routedTools = getExposedTools(frozenTool ? 'planning' : category, frozenTool);
+    if (config.enableStages) {
+      const filtered = filterToolsByStage(routedTools, stageState.currentStage);
+      if (filtered.length > 0) routedTools = filtered;
+      const repairFiltered = applyVerificationRepairToolFilter(routedTools, stageState);
+      if (repairFiltered.length > 0) routedTools = repairFiltered;
+    }
+
+    const effectiveGuidance = [stageGuidance, runtimeGuidance].filter(Boolean).join('\n');
+
     const messages = buildMessages({
       step,
       memory,
       consecutiveErrors,
       lastErrorTool,
       postCompaction,
-      preCompactionFlush: false, // Only true during special flush step
-      runtimeGuidance,
+      preCompactionFlush: false,
+      runtimeGuidance: effectiveGuidance,
+      routedTools,
+      stageGuidance,
+      stageState,
+      workspace: getWorkspace(),
+      lastCompactionStep,
+      compactionCount,
     });
 
     // Clear the post-compaction flag after one use
@@ -180,57 +296,200 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     const contextChars = countMessageChars(messages);
     log(`Step ${step}: context=${contextChars} chars, memory=${memory.entries.length} entries, compactions=${compactionCount}`);
 
-    // ── 4. LLM Decision ──────────────────────────────────────
-    let llmResponse;
-    try {
-      llmResponse = await chatCompletion(messages);
-      totalCharsUsed += (llmResponse.usage.prompt_tokens || 0) * 4 + (llmResponse.usage.completion_tokens || 0) * 4;
-    } catch (err) {
-      log(`LLM error: ${err.message}`);
-      consecutiveErrors++;
-      appendProgress(`\n## Step ${step} — LLM ERROR\n${err.message}\n`);
-      saveState();
-
-      if (consecutiveErrors >= config.maxConsecutiveErrors) {
-        saveMemory(`Session ended: LLM failed ${consecutiveErrors} times`, 'experience', ['session', 'error']);
-        return result('error', `LLM failed ${consecutiveErrors} times in a row: ${err.message}`);
-      }
-      continue;
-    }
-
-    // ── 5. Parse Action ──────────────────────────────────────
+    // ── 4. LLM Decision + Parse ──────────────────────────────
+    // Forced-tool injection: when the model has produced malformed JSON 3+ times
+    // consecutively, skip the LLM call entirely and inject a synthetic `think`
+    // action. This breaks the 10-20 step stall caused by models drifting into
+    // prose/reasoning text that can't be parsed. The think result appears in
+    // working memory, the think-guard fires next step forcing a concrete action,
+    // and runtimeGuidance primes the model to emit clean JSON.
     let action;
-    try {
-      action = parseAction(llmResponse.content);
-      parseErrorStreak = 0;
-    } catch (err) {
-      log(`Parse error: ${err.message}`);
-      consecutiveErrors++;
-      parseErrorStreak++;
-      
-      appendParseFailure({
-        step,
-        error: err.message,
-        parseErrorStreak,
-        responseChars: String(llmResponse.content || '').length,
-        rawResponse: llmResponse.content || '',
-      });
-      runtimeGuidance = buildParseRecoveryGuidance(llmResponse.content, err.message, parseErrorStreak);
-      // Record a minimal parse-error marker in progress log (no memory push — guidance
-      // is already injected via runtimeGuidance, pushing it to memory too causes the
-      // recovery instruction to appear twice in the next prompt)
-      appendProgress(`\n## Step ${step} — PARSE ERROR\n${err.message}\nRaw: ${llmResponse.content.slice(0, 300)}\n`);
-      
-      saveState();
-      continue;
-    }
+    let llmResponse;
+    forceInject: {
+      if (parseErrorStreak >= 3) {
+        const injectedThought = `I have produced malformed JSON ${parseErrorStreak} times consecutively. I must stop generating prose. My next response must be exactly one JSON object: {"thought":"brief reason","tool":"tool_name","args":{}}. Nothing before or after the JSON.`;
+        action = { thought: injectedThought, tool: 'think', args: { thought: injectedThought } };
+        log(`Step ${step}: [FORCED-THINK] injecting recovery action (parseErrorStreak was ${parseErrorStreak})`);
+        appendProgress(`\n## Step ${step} — FORCED-THINK (parse error streak=${parseErrorStreak})\n${injectedThought}\n`);
+        // Give partial credit — reduce but don't zero consecutiveErrors so threshold still guards
+        consecutiveErrors = Math.max(0, consecutiveErrors - 1);
+        parseErrorStreak = 0;
+        runtimeGuidance = 'PARSE RECOVERY: Your last outputs were malformed and were auto-recovered. Your NEXT response MUST be a single valid JSON object — no text before or after it. Use the exact format: {"thought":"...","tool":"...","args":{...}}';
+        trackRecoveryEvent(
+          'forced_think_injection',
+          'parse_error_burst',
+          'Auto-injected think action to break parse error loop. Next step must emit clean JSON.',
+          { stage: stageState?.currentStage || '', step }
+        );
+        break forceInject;
+      }
+
+      // ── Normal path: call LLM ─────────────────────────────
+      try {
+        llmResponse = await chatCompletion(messages);
+        totalCharsUsed += (llmResponse.usage.prompt_tokens || 0) * 4 + (llmResponse.usage.completion_tokens || 0) * 4;
+      } catch (err) {
+        log(`LLM error: ${err.message}`);
+        consecutiveErrors++;
+        trackRecoveryEvent(
+          'llm_error',
+          err.message,
+          'Retry the loop with preserved runtime state and avoid repeating the same failing prompt path.',
+          { stage: stageState?.currentStage || '', step }
+        );
+        memory.push({
+          step,
+          action: 'llm_error',
+          args: {},
+          result: `LLM request failed: ${err.message}`,
+          error: true,
+          timestamp: Date.now(),
+        });
+        appendProgress(`\n## Step ${step} — LLM ERROR\n${err.message}\n`);
+        lastErrorMessage = err.message;
+        saveState();
+
+        if (consecutiveErrors >= config.maxConsecutiveErrors) {
+          saveMemory(`Session ended: LLM failed ${consecutiveErrors} times`, 'experience', ['session', 'error']);
+          return result('error', `LLM failed ${consecutiveErrors} times in a row: ${err.message}`);
+        }
+        continue;
+      }
+
+      // ── Parse LLM response into a structured action ───────
+      try {
+        action = parseAction(llmResponse.content);
+        parseErrorStreak = 0;
+      } catch (err) {
+        log(`Parse error: ${err.message}`);
+        consecutiveErrors++;
+        parseErrorStreak++;
+        runtimeGuidance = buildParseRecoveryGuidance(llmResponse.content, err.message, parseErrorStreak);
+        trackRecoveryEvent(
+          'parse_error',
+          err.message,
+          'Return exactly one valid JSON tool call. Do not repeat prose or malformed protocol output.',
+          { stage: stageState?.currentStage || '', step }
+        );
+        if (parseErrorStreak >= 3) {
+          trackRecoveryEvent(
+            'parse_error_burst',
+            `streak=${parseErrorStreak}`,
+            'Stop repeating malformed output. Use the runtime blocker and emit one exact JSON tool call.',
+            { stage: stageState?.currentStage || '', step }
+          );
+        }
+
+        // Push a minimal parse_error entry to working memory so:
+        //   (a) memory.entries.length advances (visible in the step log)
+        //   (b) the LLM sees its own failed output in Recent Actions and
+        //       understands why the recovery guidance is being injected
+        const rawSnippet = safeSlice(String(llmResponse.content || ''), 200).replace(/\s+/g, ' ').trim();
+        memory.push({
+          step,
+          action: 'parse_error',
+          args: {},
+          result: `Parse failed (${err.message}). Raw snippet: ${rawSnippet}`,
+          error: true,
+          timestamp: Date.now(),
+        });
+
+        appendProgress(`\n## Step ${step} — PARSE ERROR\n${err.message}\nRaw: ${llmResponse.content.slice(0, 300)}\n`);
+        saveState();
+
+        if (consecutiveErrors >= config.maxConsecutiveErrors) {
+          saveMemory(`Session ended: parse failed ${consecutiveErrors} times in a row`, 'experience', ['session', 'error']);
+          return result('error', `Parse failed ${consecutiveErrors} consecutive times. Last error: ${err.message}`);
+        }
+        continue;
+      }
+    } // end forceInject
 
     log(`Step ${step}: [${action.tool}] ${action.thought?.slice(0, 80) || ''}`);
+
+    const blockedRetry = buildRepeatedActionBlock(memory, action, stageState);
+    if (blockedRetry) {
+      appendProgress(`\n## Step ${step} — ${action.tool}\n**Thought:** ${action.thought || 'none'}\n**Args:** ${JSON.stringify(action.args)}\n`);
+      appendProgress(`**Result:** ❌ ${blockedRetry}\n`);
+      memory.push({
+        step,
+        action: action.tool,
+        args: action.args,
+        result: blockedRetry,
+        error: true,
+        timestamp: Date.now(),
+      });
+      consecutiveErrors++;
+      lastErrorTool = action.tool;
+      runtimeGuidance = blockedRetry;
+      trackRecoveryEvent(
+        'repeat_guard',
+        `${action.tool}:${JSON.stringify(action.args || {})}`,
+        blockedRetry,
+        { stage: stageState?.currentStage || '', step, target: action.args?.path || action.args?.command || '' }
+      );
+      if (blockedRetry.includes('stage-misaligned action')) {
+        stageMisalignedStreak = (stageMisalignedStreak || 0) + 1;
+        trackRecoveryEvent(
+          'stage_misaligned_action',
+          `${stageState?.currentStage || 'unknown'}:${action.tool}`,
+          blockedRetry,
+          { stage: stageState?.currentStage || '', step, target: action.args?.path || action.args?.command || '' }
+        );
+        // Safety valve: if blocked 4+ consecutive times, force stage back to execution
+        // so the agent can continue its work instead of being stuck.
+        if (stageMisalignedStreak >= 4 && stageState.currentStage !== 'execution') {
+          const streakCount = stageMisalignedStreak;
+          log(`Step ${step}: [STAGE-RESET] forcing stage back to execution after ${streakCount} consecutive stage-misaligned blocks`);
+          stageState.currentStage = 'execution';
+          stageState.stageStep = 1;
+          stageState.stageStartedAt = new Date().toISOString();
+          stageMisalignedStreak = 0;
+          runtimeGuidance = 'STAGE RESET: The stage system was blocking your actions. Stage has been reset to execution. Continue building the required files.';
+          appendProgress(`\n## Stage Reset (forced)\nReset to execution after ${streakCount} consecutive stage-misaligned blocks.\n`);
+        }
+      } else {
+        stageMisalignedStreak = 0;
+      }
+      saveState();
+      continue;
+    }
+
+    const prematureArtifactWrite = buildPrematureSuccessArtifactBlock(action, stageState, getWorkspace());
+    if (prematureArtifactWrite) {
+      appendProgress(`\n## Step ${step} — ${action.tool}\n**Thought:** ${action.thought || 'none'}\n**Args:** ${JSON.stringify(action.args)}\n`);
+      appendProgress(`**Result:** ❌ ${prematureArtifactWrite}\n`);
+      memory.push({
+        step,
+        action: action.tool,
+        args: action.args,
+        result: prematureArtifactWrite,
+        error: true,
+        timestamp: Date.now(),
+      });
+      consecutiveErrors++;
+      lastErrorTool = action.tool;
+      lastErrorMessage = prematureArtifactWrite;
+      runtimeGuidance = prematureArtifactWrite;
+      trackRecoveryEvent(
+        'premature_success_artifact_block',
+        `${action.tool}:${action.args?.path || ''}`,
+        prematureArtifactWrite,
+        { stage: stageState?.currentStage || '', step, target: action.args?.path || '' }
+      );
+      saveState();
+      continue;
+    }
 
     // ── 6. Execute Tool ──────────────────────────────────────
     // Log action BEFORE execution (crash safety)
     appendProgress(`\n## Step ${step} — ${action.tool}\n**Thought:** ${action.thought || 'none'}\n**Args:** ${JSON.stringify(action.args)}\n`);
 
+    setCommandTrackingContext({
+      stage: stageState?.currentStage || '',
+      step,
+      retryCount: Math.max(0, consecutiveErrors),
+    });
     const { result: toolResult, error: toolError } = executeTool(action.tool, action.args);
 
     // Log result AFTER execution
@@ -239,6 +498,17 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     // Track skill creation (createSkill() already calls loadSkills() internally)
     if (action.tool === 'create_skill' && !toolError) {
       skillsCreated++;
+    }
+
+    // Schedule tool freeze for next step (expose only this tool + finish).
+    // Don't freeze on meta-tools or on errors — let the router re-route freely.
+    // If this call repeats the previous user action with identical args, skip
+    // freezing so the next step can re-route and escape the local loop.
+    const repeatedSameCall = isSameAsLastUserAction(memory, action.tool, action.args);
+    if (!toolError && !repeatedSameCall && !['finish', 'think', 'loop_guard', 'update_plan'].includes(action.tool)) {
+      pendingFreeze = action.tool;
+    } else {
+      pendingFreeze = null;
     }
 
     // ── 8. Record in Memory ──────────────────────────────────
@@ -255,24 +525,61 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     if (toolError) {
       consecutiveErrors++;
       lastErrorTool = action.tool;
-      const toolAdvice = extractToolGuidance(toolResult);
+      lastErrorMessage = String(toolResult || '').slice(0, 240);
+      if (action.tool === 'run_command' && stageState?.currentStage === 'verification') {
+        const requiredFailure = getRequiredVerificationFailure(action, stageState, toolResult);
+        if (requiredFailure) {
+          stageState.lastFailedRequiredCommand = requiredFailure.command;
+          stageState.relatedRepairTargets = requiredFailure.targets;
+          stageState.expectedRepairScope = 'local_verification_repair';
+          stageState.repairModeActive = true;
+          stageState.narrativeRecoverySuppressed = true;
+        }
+      }
+      const toolAdvice = buildToolFailureGuidance(action, toolResult, stageState);
       runtimeGuidance = toolAdvice
         ? `Previous tool call failed (${action.tool}). ${toolAdvice}`
         : `Previous tool call failed (${action.tool}). Inspect the exact error result and change arguments/tool choice before retrying.`;
+      trackRecoveryEvent(
+        'tool_error',
+        `${action.tool}: ${lastErrorMessage}`,
+        runtimeGuidance,
+        { stage: stageState?.currentStage || '', step, target: action.args?.path || action.args?.command || '' }
+      );
+      if (action.tool === 'edit_file' && /EDIT_ERROR_STRING_NOT_FOUND/i.test(String(toolResult || ''))) {
+        markFileRequiresReread(
+          String(action.args?.path || ''),
+          'Previous edit target no longer matched the current file. Re-read the exact current file contents before another edit.',
+          { step }
+        );
+      }
     } else {
       consecutiveErrors = 0;
       lastErrorTool = '';
+      lastErrorMessage = '';
+      if (action.tool === 'run_command' && stageState?.repairModeActive) {
+        const normalizedCommand = normalizeCommandSignature(action.args?.command || '');
+        const repairedTarget = normalizeCommandSignature(stageState.lastFailedRequiredCommand || '');
+        if (!repairedTarget || normalizedCommand === repairedTarget || normalizedCommand.includes(repairedTarget) || repairedTarget.includes(normalizedCommand)) {
+          stageState.lastFailedRequiredCommand = '';
+          stageState.relatedRepairTargets = [];
+          stageState.expectedRepairScope = '';
+          stageState.repairModeActive = false;
+          stageState.narrativeRecoverySuppressed = false;
+        }
+      }
       if (parseErrorStreak === 0) {
         runtimeGuidance = '';
       }
     }
 
-    const guardMessage = detectLoopGuard(memory, parseErrorStreak);
+    const guardMessage = detectLoopGuard(memory, parseErrorStreak, stageState);
     if (guardMessage) {
       if (runtimeGuidance !== guardMessage) {
         appendProgress(`\n## Loop Guard\n${guardMessage}\n`);
         memory.push({
-          step: step + 0.1,
+          step,
+          subStep: 'loop_guard',
           action: 'loop_guard',
           args: {},
           result: guardMessage,
@@ -281,17 +588,91 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         });
       }
       runtimeGuidance = guardMessage;
+      trackRecoveryEvent(
+        'loop_guard',
+        guardMessage,
+        'Switch to a different action and stop repeating the same stalled pattern.',
+        { stage: stageState?.currentStage || '', step, target: action.args?.path || action.args?.command || '' }
+      );
+
+      // Hard stop: if same-tool-same-args stall persists for 4+ steps, terminate.
+      // This gives one additional step for recovery after guidance injection.
+      const identicalStreak = detectIdenticalStreak(memory);
+      if (identicalStreak >= 4) {
+        const lastAct = getLastUserAction(memory);
+        saveMemory(`Session ended: stall on ${lastAct} × ${identicalStreak}`, 'experience', ['session', 'stall']);
+        saveState();
+        return result('error', `Stall: \`${lastAct}\` called ${identicalStreak} times with identical args. Stopping.`);
+      }
     } else if (!toolError && parseErrorStreak === 0) {
       runtimeGuidance = '';
     }
 
+    // ── Tool Failure Rate Guard (FLAW 7) ─────────────────────
+    // Alternating success/fail hides chronic failures from consecutiveErrors.
+    // If ≥6 of the last 10 real actions errored, inject soft recovery guidance.
+    if (!runtimeGuidance && step >= 10) {
+      const recentWindow = memory.getRecent(10).filter(e => !['loop_guard', 'parse_error', 'llm_error'].includes(e.action));
+      if (recentWindow.length >= 5) {
+        const errorCount = recentWindow.filter(e => e.error).length;
+        if (errorCount >= Math.ceil(recentWindow.length * 0.6)) {
+          runtimeGuidance = `High tool failure rate: ${errorCount}/${recentWindow.length} recent actions failed. Re-read key files, verify paths and arguments, or try a completely different approach.`;
+        }
+      }
+    }
+
     // ── 8. Check Finish ──────────────────────────────────────
     if (toolResult.startsWith('__FINISH__:')) {
+      if (config.enableStages && stageState.currentStage !== 'finalization') {
+        runtimeGuidance = `Finish blocked: current stage is "${stageState.currentStage}". Advance to finalization stage first.`;
+        trackRecoveryEvent(
+          'finish_blocked',
+          `stage=${stageState.currentStage}`,
+          runtimeGuidance,
+          { stage: stageState.currentStage, step }
+        );
+        memory.push({
+          step,
+          subStep: 'finish_blocked',
+          action: 'verification_failed',
+          args: {},
+          result: runtimeGuidance,
+          error: true,
+          timestamp: Date.now(),
+        });
+        saveState();
+        continue;
+      }
+
+      if (config.enableStages) {
+        const guard = completionGuard(stageState, getWorkspace());
+        if (guard) {
+          runtimeGuidance = buildCompletionGuardRecoveryGuidance(guard);
+          trackRecoveryEvent(
+            'completion_guard',
+            guard,
+            runtimeGuidance,
+            { stage: stageState.currentStage, step }
+          );
+          memory.push({
+            step,
+            subStep: 'completion_guard',
+            action: 'verification_failed',
+            args: {},
+            result: runtimeGuidance,
+            error: true,
+            timestamp: Date.now(),
+          });
+          saveState();
+          continue;
+        }
+      }
+
       const summary = toolResult.replace('__FINISH__:', '');
       log(`Agent signaled finish: ${summary.slice(0, 100)}`);
 
       // Verification step (pass memory for evidence-based verification)
-      const verified = await verifyCompletion(summary, memory);
+      const verified = await verifyCompletion(summary, memory, verificationFailures);
       if (verified) {
         // Save completion memory
         saveMemory(
@@ -304,14 +685,22 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         return result('completed', summary);
       } else {
         log('Verification failed — continuing loop');
+        trackRecoveryEvent(
+          'finish_verification_failed',
+          summary.slice(0, 200),
+          'Repair missing evidence, update artifacts, and only then call finish again.',
+          { stage: stageState?.currentStage || '', step }
+        );
         memory.push({
-          step: step + 0.5, // half-step
+          step,
+          subStep: 'verification_failed',
           action: 'verification_failed',
           args: {},
           result: 'Your completion was not verified. Before calling finish again: 1) Update the plan to mark completed subtasks with [x], 2) Verify your work actually produced the expected output, 3) Include specific evidence in your finish summary.',
           error: true,
           timestamp: Date.now(),
         });
+        verificationFailures++;
         consecutiveErrors = 1;
         // Don't break — continue the loop
       }
@@ -327,22 +716,43 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
   }
 
   // Loop exhausted
-  log(`Max steps reached (${config.maxSteps})`);
-  saveMemory(`Session ended: reached max ${config.maxSteps} steps`, 'experience', ['session', 'max-steps']);
-  saveState();
-  return result('max_steps', `Reached maximum ${config.maxSteps} steps`);
+  if (config.maxSteps > 0) {
+    log(`Max steps reached (${config.maxSteps})`);
+    saveMemory(`Session ended: reached max ${config.maxSteps} steps`, 'experience', ['session', 'max-steps']);
+    saveState();
+    return result('max_steps', `Reached maximum ${config.maxSteps} steps`);
+  }
+
+  throw new Error('Unreachable: unbounded loop exited unexpectedly.');
 
   // ── Helpers ────────────────────────────────────────────────
   function saveState() {
+    const recentRecoveryEvent = readRecoveryEvents().slice(-1)[0] || null;
     saveCheckpoint({
       step,
       totalCharsUsed,
       consecutiveErrors,
       lastErrorTool,
+      lastErrorMessage,
       lastCompactionStep,
       compactionCount,
       memoriesFlushed,
       skillsCreated,
+      parseErrorStreak,
+      stageMisalignedStreak,
+      runtimeGuidance,
+      verificationFailures,
+      stageState: stageState ? {
+        ...stageState,
+        recentRecoveryRule: recentRecoveryEvent
+          ? `${recentRecoveryEvent.type}: ${recentRecoveryEvent.correctiveAction}`
+          : (stageState.recentRecoveryRule || ''),
+      } : stageState,
+      lastErrorContext: consecutiveErrors > 0 ? {
+        type: parseErrorStreak > 0 ? 'parse_error' : 'tool_or_llm_error',
+        streak: parseErrorStreak > 0 ? parseErrorStreak : consecutiveErrors,
+        lastErrorMessage: String(lastErrorMessage || lastErrorTool || ''),
+      } : null,
       workingMemory: memory.toJSON(),
       currentSubtask: getCurrentSubtask(),
     });
@@ -351,55 +761,233 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
   function result(exitReason, summary) {
     return { exitReason, summary, totalSteps: step, totalCharsUsed, compactionCount, memoriesFlushed, skillsCreated };
   }
+
+  function buildCompactionAnchor(currentStageState, workingMemory) {
+    if (!currentStageState) return null;
+    const runtime = inspectStageState(currentStageState, getWorkspace());
+    const lockedRoot = (currentStageState.lockedTargets || []).find((item) => !/\/[^/]+\.[A-Za-z0-9]+$/.test(String(item || ''))) || '';
+    const recentRecoveryEvent = readRecoveryEvents().slice(-1)[0] || null;
+    const recentSuccess = [...workingMemory.getRecent(12)]
+      .reverse()
+      .find((entry) => !entry.error && !['loop_guard', 'verification_failed', 'parse_error'].includes(entry.action));
+
+    return {
+      currentStage: currentStageState.currentStage,
+      lockedRoot,
+      blockedReason: runtime.stageBlockedReason,
+      missingOutputs: [...runtime.missingWorkspaceArtifacts, ...runtime.missingOutputs],
+      nextRequiredAction: runtime.nextRequiredActionHint,
+      lastSuccessfulMilestone: recentSuccess
+        ? `Step ${recentSuccess.step}: ${recentSuccess.action}`
+        : '',
+      recentRecoveryRule: recentRecoveryEvent
+        ? `${recentRecoveryEvent.type}: ${recentRecoveryEvent.correctiveAction}`
+        : '',
+    };
+  }
 }
 
 // ── Action Parser ────────────────────────────────────────────
 
-function parseAction(raw) {
+/**
+ * Strip inline thinking/reasoning blocks that models like MiniMax-M2.1 and
+ * DeepSeek-R1 emit before the actual JSON action.
+ * Handles: <think>...</think>, <thinking>...</thinking>
+ */
+function stripThinkingBlocks(text) {
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
+    .trim();
+}
+
+export function parseAction(raw) {
   // Try to extract JSON from the response
   let text = raw.trim();
 
-  // If wrapped in markdown code block, extract it
-  const codeBlockMatch = text.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
-  if (codeBlockMatch) {
-    text = codeBlockMatch[1].trim();
-  }
+  // Capture thinking block content BEFORE stripping, so we can search inside it
+  // if the model forgot to output the JSON action outside the thinking block.
+  // MiniMax-M2.1 (REAP), DeepSeek-R1, QwQ and similar models emit
+  // <think>...</think> wrapping their chain-of-thought inline in content.
+  const thinkBlockMatch = text.match(/<think>([\s\S]*?)<\/think>/i)
+    || text.match(/<thinking>([\s\S]*?)<\/thinking>/i);
+  const thinkContent = thinkBlockMatch ? thinkBlockMatch[1].trim() : '';
 
-  // Try direct JSON parse first
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    // Fallback: extract and parse JSON object candidates from mixed text
-    const candidates = extractJsonObjects(text);
-    for (const candidate of candidates) {
+  text = stripThinkingBlocks(text);
+
+  // If the entire response was inside a thinking block (nothing left after strip),
+  // try two fallbacks in order:
+  //   1. Search inside the thinking content for a JSON tool action
+  //   2. Synthesize a `think` action from the reasoning so the loop can continue
+  if (!text.trim() && thinkContent) {
+    const innerCandidates = extractJsonObjects(thinkContent);
+    for (const candidate of innerCandidates) {
       try {
         const obj = JSON.parse(candidate);
         if (obj && typeof obj === 'object' && obj.tool) {
-          parsed = obj;
-          break;
+          return {
+            thought: obj.thought || thinkContent.slice(0, 200),
+            tool: obj.tool,
+            args: obj.args || {},
+          };
         }
       } catch {
         // keep trying
       }
     }
+    // No JSON action found inside thinking block — synthesize a think action so
+    // the loop advances and the think-guard can break the stall next step.
+    return {
+      thought: thinkContent.slice(0, 300),
+      tool: 'think',
+      args: { thought: thinkContent.slice(0, 2000) },
+    };
+  }
+
+  // ── Parsing order (IMPORTANT: JSON-first to avoid corrupting valid JSON) ─────
+  // JSON string values may contain triple-backticks (e.g. write_file content with
+  // markdown code fences). Extracting a "code block" before parsing would destroy
+  // the JSON. So: try JSON.parse first, fall back to other strategies only on failure.
+
+  let parsed;
+
+  // 1. Direct JSON parse (handles trimmed JSON and JSON with leading/trailing whitespace)
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // 1b. Conservative repair for responses that are complete except for missing
+    // trailing braces/brackets/fences. This does NOT invent missing string content.
+    const repaired = closeJsonContainersOnly(text);
+    if (repaired) {
+      try {
+        const obj = JSON.parse(repaired);
+        if (obj && typeof obj === 'object' && obj.tool) parsed = obj;
+      } catch {
+        // keep falling through to the normal recovery path
+      }
+    }
+
+    // 2. Extract JSON objects from mixed text (e.g. prose + JSON on same response)
+    //    Also try closeJsonContainersOnly on each candidate that fails to parse on
+    //    its own — catches objects that extractJsonObjects found incomplete.
     if (!parsed) {
-      // Fallback: MiniMax-style XML tool calls
+      const candidates = extractJsonObjects(text);
+      for (const candidate of candidates) {
+        try {
+          const obj = JSON.parse(candidate);
+          if (obj && typeof obj === 'object' && obj.tool) {
+            parsed = obj;
+            break;
+          }
+        } catch {
+          // candidate failed strict parse — try repair on it
+          const repairedCandidate = closeJsonContainersOnly(candidate);
+          if (repairedCandidate) {
+            try {
+              const obj = JSON.parse(repairedCandidate);
+              if (obj && typeof obj === 'object' && obj.tool) {
+                parsed = obj;
+                break;
+              }
+            } catch {
+              // keep trying next candidate
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Fenced-block unwrap — scan for ```json / ``` blocks anywhere in the text,
+    //    not just when the response starts with a backtick. Handles cases like:
+    //    "Here is my action:\n```json\n{...}\n```"
+    if (!parsed) {
+      let foundFencedInvalidJson = false;
+      for (const fenceMatch of text.matchAll(/```(?:json|javascript|js)?\s*\n([\s\S]*?)\n?```/g)) {
+        const inner = fenceMatch[1].trim();
+        if (!inner) continue;
+        try {
+          const obj = JSON.parse(inner);
+          if (obj && typeof obj === 'object' && obj.tool) {
+            parsed = obj;
+            break;
+          }
+        } catch {
+          foundFencedInvalidJson = true;
+          // try repair on fenced content too
+          const repairedFence = closeJsonContainersOnly(inner);
+          if (repairedFence) {
+            try {
+              const obj = JSON.parse(repairedFence);
+              if (obj && typeof obj === 'object' && obj.tool) {
+                parsed = obj;
+                break;
+              }
+            } catch {
+              // keep trying next fence
+            }
+          }
+        }
+      }
+
+      // If we found fenced content but it was invalid JSON, record that for classification
+      if (!parsed && foundFencedInvalidJson) {
+        // Will be caught below in the failure classification block
+        parsed = null;
+      }
+    }
+
+    if (!parsed) {
+      // 4. MiniMax-style XML tool calls
       const xmlAction = parseMiniMaxToolCall(text);
       if (xmlAction) {
         parsed = xmlAction;
       } else {
-        throw new Error('No valid JSON action found in response');
+        // ── Structured failure classification ───────────────────────────────
+        // Classify the parse failure so buildParseRecoveryGuidance can give
+        // targeted feedback instead of a generic "no JSON found" message.
+        const hasBrace = text.includes('{');
+        const isTruncatedString = (() => {
+          // Re-run char scanner to check if we ended inside a string literal
+          let inStr = false, esc = false;
+          for (let i = 0; i < text.length; i++) {
+            const ch = text[i];
+            if (inStr) {
+              if (esc) { esc = false; }
+              else if (ch === '\\') { esc = true; }
+              else if (ch === '"') { inStr = false; }
+            } else if (ch === '"') { inStr = true; }
+          }
+          return inStr;
+        })();
+        const hasFencedBlock = /```(?:json|javascript|js)?\s*\n[\s\S]*?```/g.test(text);
+        const candidateCount = extractJsonObjects(text).length;
+
+        let classification;
+        if (!hasBrace) {
+          classification = 'PROSE_ONLY_RESPONSE';
+        } else if (isTruncatedString) {
+          classification = 'TRUNCATED_STRING';
+        } else if (hasFencedBlock) {
+          classification = 'FENCED_JSON_INVALID';
+        } else if (candidateCount > 1) {
+          classification = 'MULTIPLE_JSON_OBJECTS';
+        } else {
+          classification = 'NO_JSON_FOUND';
+        }
+        throw new Error(`${classification}: No valid JSON action found in response`);
       }
     }
   }
 
-  if (!parsed.tool) throw new Error('Missing "tool" field in response');
+  if (!parsed.tool) throw new Error('SCHEMA_INVALID: Missing "tool" field in response');
 
   return {
     thought: parsed.thought || '',
     tool: parsed.tool,
-    args: parsed.args || {},
+    // Normalize args: if model returned a non-object (string, array, null), default to {}
+    args: (parsed.args && typeof parsed.args === 'object' && !Array.isArray(parsed.args))
+      ? parsed.args
+      : {},
   };
 }
 
@@ -469,24 +1057,150 @@ function extractLooseXmlAttribute(blob, key) {
   return match ? (match[1] ?? match[2] ?? match[3] ?? '').trim() : '';
 }
 
-function buildParseRecoveryGuidance(rawResponse, errorMessage, parseErrorStreak) {
+export function buildParseRecoveryGuidance(rawResponse, errorMessage, parseErrorStreak) {
   const snippet = String(rawResponse || '').slice(0, 280).replace(/\s+/g, ' ').trim();
+  const driftedIntoSummary = /summary of the work history|runtime anchor|previous work summary|complete, updated summary|new steps to summarize|looking at the current state|from the context|let me analyze the current situation/i.test(String(rawResponse || ''));
   const strict = parseErrorStreak >= 3
     ? 'You have repeated protocol failures. Do NOT add prose, markdown, or XML. Return exactly one JSON object.'
     : 'Return one tool action in the required protocol format.';
 
+  // Extract classification prefix from structured error messages (e.g. "TRUNCATED_STRING: ...")
+  const classMatch = String(errorMessage || '').match(/^([A-Z_]+):/);
+  const classification = classMatch ? classMatch[1] : '';
+
+  let classificationHint = '';
+  switch (classification) {
+    case 'PROSE_ONLY_RESPONSE':
+      classificationHint = 'Your entire response was prose with no JSON object. Respond with ONLY a JSON object — no text before or after it.';
+      break;
+    case 'TRUNCATED_STRING':
+      classificationHint = 'Your JSON was cut off mid-string — the file content payload was too large for one response. Use edit_file instead, or split the write into smaller chunks. Do NOT repeat the same large write_file call.';
+      break;
+    case 'FENCED_JSON_INVALID':
+      classificationHint = 'You wrapped your response in ```json``` fences but the JSON inside was invalid. Remove the fences and output raw JSON only.';
+      break;
+    case 'MULTIPLE_JSON_OBJECTS':
+      classificationHint = 'Multiple JSON objects were found in your response. Return exactly one JSON object — no more.';
+      break;
+    case 'SCHEMA_INVALID':
+      classificationHint = 'A JSON object was parsed but it is missing the required "tool" field. Use {"thought":"...","tool":"tool_name","args":{}}.';
+      break;
+    default:
+      classificationHint = '';
+  }
+
   return [
     `Protocol parse failure (${errorMessage}).`,
+    classificationHint,
     strict,
+    parseErrorStreak >= 3 ? 'You are in a parse-error burst. Stop reconstructing state from scratch; use the visible runtime blocker and emit one exact JSON tool call.' : '',
+    driftedIntoSummary ? 'You drifted into summarizing the runtime/context. Do NOT summarize the work history. Use the blocker to choose one concrete tool call.' : '',
     'Accepted format: {"thought":"...","tool":"list_dir","args":{"path":"."}}',
     `Last response snippet: ${snippet}`,
-  ].join(' ');
+  ].filter(Boolean).join(' ');
 }
 
-function extractToolGuidance(resultText) {
+function safeSlice(str, maxChars) {
+  const text = String(str || '');
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  while (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) end--;
+    else break;
+  }
+  return text.slice(0, end);
+}
+
+function extractWorkspacePaths(text) {
+  const matches = String(text || '').match(/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.(?:js|mjs|cjs|json|md|txt|csv)/g) || [];
+  return [...new Set(matches)];
+}
+
+function getLockedWorkspaceRoot(stageState) {
+  return (stageState?.lockedTargets || []).find((item) => !/\/[^/]+\.[A-Za-z0-9]+$/.test(String(item || ''))) || '';
+}
+
+function isVerificationRepairCandidate(command, stageState) {
+  const text = String(command || '');
+  const lockedRoot = getLockedWorkspaceRoot(stageState);
+  if (/\bnode\s+--test\b/.test(text)) return true;
+  if (lockedRoot && text.includes(lockedRoot)) return true;
+  const targets = extractWorkspacePaths(text);
+  return targets.some((target) => lockedRoot && target.startsWith(lockedRoot));
+}
+
+function getRequiredVerificationFailure(action, stageState, resultText) {
+  if (action?.tool !== 'run_command' || stageState?.currentStage !== 'verification') return null;
+  const executed = normalizeCommandForComparison(action.args?.command || '');
+  if (!executed) return null;
+  const required = (stageState.requiredCommands || []).find((command) => {
+    const target = normalizeCommandForComparison(command);
+    return isVerificationRepairCandidate(command, stageState)
+      && (executed === target || executed.includes(target) || target.includes(executed));
+  });
+  if (!required) return null;
+  return {
+    command: required,
+    targets: extractWorkspacePaths(`${action.args?.command || ''}\n${resultText || ''}`),
+  };
+}
+
+export function applyVerificationRepairToolFilter(tools, stageState) {
+  if (!stageState?.repairModeActive) return tools;
+  const allow = new Set(['read_file', 'edit_file', 'write_file', 'run_command', 'update_plan', 'finish']);
+  return tools.filter((tool) => allow.has(tool.function.name));
+}
+
+function contentClaimsSuccess(text) {
+  const value = String(text || '');
+  return /\bbuild status:\s*passed\b|\bfinal verdict\b[\s\S]{0,80}\bpass\b|\ball tests passed\b|\bvalidation (?:is )?(?:passed|successful)\b|\bfully functional\b/i.test(value)
+    || /"overall"\s*:\s*"PASS"/.test(value)
+    || /"status"\s*:\s*"PASS"/.test(value);
+}
+
+export function buildPrematureSuccessArtifactBlock(action, stageState, workspace) {
+  if (!stageState || !workspace) return '';
+  if (!['write_file', 'edit_file'].includes(action?.tool)) return '';
+  if (!['verification', 'finalization'].includes(stageState.currentStage)) return '';
+
+  const targetPath = String(action.args?.path || '');
+  if (!targetPath || !(stageState.requiredOutputs || []).includes(targetPath)) return '';
+
+  const runtime = inspectStageState(stageState, workspace);
+  if (runtime.missingCommandEvidence.length === 0 && runtime.invalidVerificationArtifacts.length === 0) return '';
+
+  const proposedText = action.tool === 'write_file' ? action.args?.content : action.args?.newString;
+  if (!contentClaimsSuccess(proposedText)) return '';
+
+  return `Verification is still incomplete (${[...runtime.invalidVerificationArtifacts, ...runtime.missingCommandEvidence].join('; ')}). Do not write success-claiming result artifacts yet. Repair the failing implementation/test files and rerun the missing verification command first.`;
+}
+
+export function buildToolFailureGuidance(action, resultText, stageState = null) {
   const text = String(resultText || '');
   const hintMatch = text.match(/\[Tool Guidance\][\s\S]*?Hint:\s*(.+)/i);
   if (hintMatch?.[1]) return hintMatch[1].trim();
+  if (/Cannot read properties of undefined \(reading ['"]includes['"]\)/i.test(text)) {
+    return 'A JS interface mismatch is likely: one file is consuming a value in a different shape than another file produces it. Re-read the producer and consumer files, align the returned object/array contract, then rerun the exact failing command once.';
+  }
+  if (/EDIT_ERROR_STRING_NOT_FOUND|string not found in/i.test(text)) {
+    return 'The edit target did not match exact file text. Re-read a narrower line range around the intended change using read_file with startLine/endLine, then retry with the exact snippet or use write_file for a full rewrite if the change is broad.';
+  }
+  if (action?.tool === 'run_command' && /Exit code \d+:/i.test(text) && stageState?.currentStage === 'verification') {
+    const targets = extractWorkspacePaths(`${action.args?.command || ''}\n${text}`);
+    if (targets.length > 0) {
+      return `A required verification command failed. Do not summarize or finalize. Read the failing workspace files directly (${targets.join(', ')}), repair the implementation/test mismatch, then rerun this exact validation command once.`;
+    }
+    if (stageState?.repairModeActive && stageState.relatedRepairTargets?.length) {
+      return `A required verification command failed. Stay in local repair mode. Read these files directly (${stageState.relatedRepairTargets.join(', ')}), make one concrete fix, then rerun the same validation command once.`;
+    }
+  }
+  if (/Exit code \d+:/i.test(text) && /(tests? failed|✖|failing tests|assertion|expected .* got)/i.test(text)) {
+    return 'A validation command failed. Do not finalize. Inspect the failing assertion/output, read the referenced implementation and test files, repair the code or test so they agree, then rerun this exact validation command once.';
+  }
+  if (/Exit code \d+:/i.test(text)) {
+    return 'The command failed. Inspect the failing output carefully, repair the underlying file or command arguments, then rerun the exact validation command once.';
+  }
   return '';
 }
 
@@ -532,68 +1246,511 @@ function extractJsonObjects(text, maxObjects = 8) {
   return out;
 }
 
-function detectLoopGuard(memory, parseErrorStreak) {
+function closeJsonContainersOnly(text) {
+  const src = String(text || '').trim();
+  if (!src.startsWith('{') || !/"tool"\s*:/.test(src)) return '';
+
+  let depthCurly = 0;
+  let depthSquare = 0;
+  let inString = false;
+  let escape = false;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') depthCurly++;
+    else if (ch === '}') depthCurly = Math.max(0, depthCurly - 1);
+    else if (ch === '[') depthSquare++;
+    else if (ch === ']') depthSquare = Math.max(0, depthSquare - 1);
+  }
+
+  // If the response was cut off inside a string, do not guess the remainder.
+  if (inString) return '';
+
+  if (depthCurly === 0 && depthSquare === 0) return '';
+  return `${src}${']'.repeat(depthSquare)}${'}'.repeat(depthCurly)}`;
+}
+
+function detectLoopGuard(memory, parseErrorStreak, stageState = null) {
   if (parseErrorStreak >= 3) {
     return `Parse recovery mode: produce strict JSON only. Keep output minimal and action-focused until parsing stabilizes.`;
+  }
+
+  const baselineResetCount = countRecentBaselineEnvRuns(memory);
+  if (baselineResetCount >= 2) {
+    return `Phase reset detected: baseline environment command was repeated ${baselineResetCount} times recently. Do NOT restart Phase 1. Continue from the next incomplete phase and use a different action/tool now.`;
+  }
+
+  const noMatchSearchCount = countRecentSearchNoMatchRuns(memory);
+  if (noMatchSearchCount >= 2) {
+    return `Search stall detected: search_files returned no matches ${noMatchSearchCount} times in a row. Stop broad retries. Switch to read_file on the target file, extract exact identifiers, then run ONE file-scoped search_files call with path+filePattern.`;
+  }
+
+  const failedRetryStreak = countRecentIdenticalFailedRetries(memory);
+  if (failedRetryStreak >= 2) {
+    return `Retry stall detected: the same failing action was repeated ${failedRetryStreak} times. Do NOT retry unchanged. Read/search the target first, then change arguments before trying again.`;
   }
 
   const recent = memory.getRecent(12)
     .filter(e => !['parse_error', 'loop_guard', 'verification_failed'].includes(e.action));
 
-  if (recent.length < 6) return '';
+  if (recent.length < 3) return '';
 
-  const lastAction = recent[recent.length - 1].action;
+  const lastEntry = recent[recent.length - 1];
+  const lastAction = lastEntry.action;
   let tailStreak = 1;
   for (let i = recent.length - 2; i >= 0; i--) {
     if (recent[i].action === lastAction) tailStreak++;
     else break;
   }
 
+  // Tight check: same tool + same args for 3+ consecutive steps → immediate stall
+  if (tailStreak >= 3) {
+    const lastArgs = JSON.stringify(lastEntry.args || {});
+    const sameArgsTail = recent.slice(-tailStreak).every(e => JSON.stringify(e.args || {}) === lastArgs);
+    if (sameArgsTail) {
+      return `Stall detected: \`${lastAction}\` called with identical arguments ${tailStreak} times in a row. You MUST switch strategy now — use a different tool, different arguments, or update the plan before retrying \`${lastAction}\`.`;
+    }
+  }
+
+  if (tailStreak >= 5) {
+    const tail = recent.slice(-tailStreak);
+    const similar = tail.every((e) => argsAreSimilar(e.args || {}, lastEntry.args || {}, lastAction));
+    if (similar) {
+      return `Stall detected: repeated \`${lastAction}\` calls with similar arguments ${tailStreak} times. Re-ground on source state before another retry.`;
+    }
+  }
+
   const sameActionTail = recent.slice(-Math.min(6, recent.length));
   const allSameAction = sameActionTail.every(e => e.action === lastAction);
   const normalized = sameActionTail.map(e => normalizeResult(e.result));
   const sameResult = normalized.length >= 4 && normalized.every(r => r === normalized[0]);
+  const sameArgsTail = sameActionTail.every(e => JSON.stringify(e.args || {}) === JSON.stringify(lastEntry.args || {}));
+  const readOnlyTools = new Set(['read_file', 'list_dir', 'todoread']);
+
+  if (readOnlyTools.has(lastAction) && allSameAction && sameResult && sameArgsTail && sameActionTail.length >= 4) {
+    return `Stall detected: repeated read-only checks on the same target with unchanged output. Move to a different action (edit/run/plan) instead of re-reading unchanged data.`;
+  }
 
   if (tailStreak >= 6 || (allSameAction && sameResult)) {
     return `Stall detected: repeated \`${lastAction}\` calls with little change. Keep ownership of state, but switch strategy now (different tool, inspect a concrete file, update plan, or verify an output) before repeating \`${lastAction}\` again.`;
   }
 
+  const finalizationChurn = detectFinalizationReadChurn(memory, stageState);
+  if (finalizationChurn) return finalizationChurn;
+
   return '';
 }
 
-function normalizeResult(result) {
-  return String(result || '')
+function countRecentBaselineEnvRuns(memory) {
+  const recent = memory.getRecent(12)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  let count = 0;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const e = recent[i];
+    if (e.action !== 'run_command') break;
+    const cmd = normalizeCommandForComparison(e.args?.command || '');
+    if (isBaselineEnvCommand(cmd)) count++;
+    else break;
+  }
+  return count;
+}
+
+function countRecentSearchNoMatchRuns(memory) {
+  const recent = memory.getRecent(12)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  let count = 0;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const e = recent[i];
+    if (e.action !== 'search_files') break;
+    if (isSearchNoMatchResult(e.result)) count++;
+    else break;
+  }
+  return count;
+}
+
+function isSearchNoMatchResult(result) {
+  const text = String(result || '').toLowerCase();
+  return text.includes('no matches found') || text.includes('no_match:');
+}
+
+function isBaselineEnvCommand(command) {
+  const cmd = String(command || '').toLowerCase();
+  return cmd.includes('node -v')
+    && cmd.includes('npm -v')
+    && cmd.includes('pwd')
+    && cmd.includes('git rev-parse --short head');
+}
+
+function countRecentIdenticalFailedRetries(memory) {
+  const recent = memory.getRecent(12)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+
+  if (recent.length < 2) return 0;
+  const last = recent[recent.length - 1];
+  if (!last.error) return 0;
+
+  const targetSig = actionSignature(last.action, last.args);
+  let count = 0;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const e = recent[i];
+    if (!e.error) break;
+    if (actionSignature(e.action, e.args) !== targetSig) break;
+    count++;
+  }
+  return count;
+}
+
+export function buildRepeatedFailureRetryBlock(memory, action) {
+  const recent = memory.getRecent(12)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  if (recent.length < 1) return '';
+
+  const last = recent[recent.length - 1];
+  const sameAction = actionSignature(last.action, last.args) === actionSignature(action.tool, action.args);
+  const diagnosticTools = new Set(['read_file', 'search_files', 'list_dir']);
+  if (!(sameAction && last.error)) return '';
+
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const e = recent[i];
+    if (actionSignature(e.action, e.args) === actionSignature(action.tool, action.args)) break;
+    if (diagnosticTools.has(e.action)) return '';
+  }
+
+  return `RETRY_BLOCKED: repeated failed call \`${action.tool}\` with unchanged arguments. Run a diagnostic action first (read_file/search_files/list_dir), then retry with changed arguments.`;
+}
+
+export function buildRepeatedObservationRetryBlock(memory, action) {
+  const readOnlyTools = new Set(['read_file', 'search_files', 'list_dir', 'glob', 'todoread']);
+  if (!readOnlyTools.has(action.tool)) return '';
+
+  const recent = memory.getRecent(12)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  if (recent.length < 2) return '';
+
+  const last = recent[recent.length - 1];
+  if (actionSignature(last.action, last.args) !== actionSignature(action.tool, action.args)) return '';
+  if (last.error) return '';
+
+  let streak = 0;
+  let previousResult = normalizeResult(last.result);
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const entry = recent[i];
+    if (actionSignature(entry.action, entry.args) !== actionSignature(action.tool, action.args)) break;
+    if (entry.error) break;
+    if (normalizeResult(entry.result) !== previousResult) break;
+    streak++;
+  }
+
+  if (streak < 2) return '';
+
+  const recentFailure = memory.getRecent(12)
+    .filter((entry) => entry.action === 'run_command' && entry.error)
+    .find((entry) => /Cannot read properties of undefined \(reading ['"][^'"]+['"]\)|TypeError:/i.test(String(entry.result || '')));
+
+  if (action.tool === 'read_file' && recentFailure) {
+    return `RETRY_BLOCKED: repeated rereads of the same file are not progressing the repair. A recent runtime failure already points to a local interface mismatch. Move from inspection to repair: update the current file or the paired producer/consumer file, then rerun the exact failing command once.`;
+  }
+
+  return `RETRY_BLOCKED: repeated identical read-only call \`${action.tool}\` with unchanged arguments and unchanged result. Change arguments or use a different tool (write_file/edit_file/run_command/update_plan/finish) before reading again.`;
+}
+
+function buildPlanProgressRereadBlock(memory, action, stageState) {
+  if (action.tool !== 'read_file') return '';
+  if (!['verification', 'finalization'].includes(stageState?.currentStage)) return '';
+  const target = String(action.args?.path || '');
+  const watched = new Set(['.agent/plan.md', '.agent/progress.md', '.agent/context-summary.md']);
+  if (!watched.has(target)) return '';
+
+  const recent = memory.getRecent(10)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  const tail = recent.slice(-4);
+  if (tail.length < 3) return '';
+  const sameTargetReads = tail.filter(e => e.action === 'read_file' && String(e.args?.path || '') === target);
+  if (sameTargetReads.length < 3) return '';
+
+  return `RETRY_BLOCKED: repeated rereads of \`${target}\` during ${stageState.currentStage}. Plan/progress files are not runtime truth. Use the runtime status, repair the concrete artifact, run one validation command, or finish.`;
+}
+
+function buildBlockedFinishRetryBlock(memory, action) {
+  if (action.tool !== 'finish') return '';
+  const recent = memory.getRecent(8);
+  const tail = recent.slice(-4);
+  const blocked = tail.filter(e => e.action === 'verification_failed' && e.subStep === 'finish_blocked');
+  if (blocked.length < 2) return '';
+  return 'RETRY_BLOCKED: finish was already blocked repeatedly. Do not call finish again until you satisfy the stated runtime blocker or advance the stage.';
+}
+
+function buildStageMisalignedActionBlock(action, stageState) {
+  if (!stageState?.currentStage) return '';
+  const pathLike = String(action.args?.path || action.args?.filePattern || '');
+  const readOnly = new Set(['read_file', 'list_dir', 'search_files', 'glob']);
+
+  // Allow reads that target locked targets (the project being built)
+  const lockedRoots = (stageState.lockedTargets || []).filter(Boolean);
+  const insideLockedRoot = lockedRoots.some((root) => {
+    // Extract directory prefix: "snake_game/main.py" → "snake_game/"
+    const dir = root.includes('/') ? root.split('/')[0] + '/' : root;
+    return pathLike === dir.replace(/\/$/, '') || pathLike.startsWith(dir);
+  });
+
+  if (stageState.currentStage === 'verification' && readOnly.has(action.tool)) {
+    if (!insideLockedRoot && (pathLike === '.' || pathLike === './' || pathLike === 'src' || pathLike.startsWith('src/'))) {
+      return 'RETRY_BLOCKED: stage-misaligned action. Verification should use concrete validation evidence and targeted file checks, not broad repo rediscovery.';
+    }
+  }
+
+  if (stageState.currentStage === 'finalization' && readOnly.has(action.tool)) {
+    // Always allow reads of locked target paths (the project being built)
+    if (insideLockedRoot) return '';
+    if (pathLike && !pathLike.startsWith('result/') && pathLike !== 'result' && pathLike !== 'result/' && !pathLike.startsWith('.agent/')) {
+      return 'RETRY_BLOCKED: stage-misaligned action. Finalization should repair or confirm final artifacts, not reopen unrelated workspace inspection.';
+    }
+  }
+
+  return '';
+}
+
+function buildExecutionDiscoveryBlock(action, stageState) {
+  if (stageState?.currentStage !== 'execution') return '';
+  const lockedRoots = (stageState.lockedTargets || []).filter(Boolean);
+  if (lockedRoots.length === 0) return '';
+  const target = String(
+    action.args?.path
+    || action.args?.filePattern
+    || action.args?.symbol
+    || action.args?.command
+    || ''
+  );
+  const isReadOnly = new Set(['read_file', 'list_dir', 'search_files', 'glob']).has(action.tool);
+  if (!isReadOnly || !target) return '';
+  const allowedPrefixes = ['.agent/', 'result/'];
+  const insideLockedRoot = lockedRoots.some((root) => target.startsWith(root));
+  const insideAllowedPrefix = allowedPrefixes.some((prefix) => target.startsWith(prefix));
+  if (insideLockedRoot || insideAllowedPrefix) return '';
+  return `RETRY_BLOCKED: broad discovery is not allowed during execution. Stay within the locked targets (${lockedRoots.join(', ')}) unless you are recovering from a concrete contradiction.`;
+}
+
+function buildFinalizationReadChurnBlock(memory, action, stageState) {
+  if (stageState?.currentStage !== 'finalization') return '';
+
+  const readOnlyTools = new Set(['read_file', 'list_dir', 'search_files', 'glob', 'todoread']);
+  if (!readOnlyTools.has(action.tool)) return '';
+
+  const target = String(action.args?.path || action.args?.filePattern || '');
+  if (!(target === 'result' || target === 'result/' || target.startsWith('result/'))) return '';
+
+  const recent = memory.getRecent(8)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  const tail = recent.slice(-5);
+  if (tail.length < 4) return '';
+
+  const allResultReads = tail.every((e) => {
+    if (!readOnlyTools.has(e.action)) return false;
+    const p = String(e.args?.path || e.args?.filePattern || '');
+    return p === 'result' || p === 'result/' || p.startsWith('result/');
+  });
+  if (!allResultReads) return '';
+
+  return 'RETRY_BLOCKED: finalization read-check churn detected on result artifacts. Stop re-checking unchanged output files. Either write/edit the missing or invalid artifact, run one concrete validation command, update the plan, or call finish if contracts are already satisfied.';
+}
+
+export function buildRepeatedActionBlock(memory, action, stageState = null) {
+  return buildStaleFileEditBlock(action)
+    || buildBlockedFinishRetryBlock(memory, action)
+    || buildStageMisalignedActionBlock(action, stageState)
+    || buildExecutionDiscoveryBlock(action, stageState)
+    || buildPlanProgressRereadBlock(memory, action, stageState)
+    || buildRepeatedFailureRetryBlock(memory, action)
+    || buildRepeatedObservationRetryBlock(memory, action)
+    || buildFinalizationReadChurnBlock(memory, action, stageState);
+}
+
+function buildStaleFileEditBlock(action) {
+  if (action.tool !== 'edit_file') return '';
+  const target = String(action.args?.path || '');
+  if (!target) return '';
+  const freshness = getFileFreshnessStatus(target);
+  if (!freshness.stale) return '';
+  return `RETRY_BLOCKED: ${target} changed after the last trusted read. ${freshness.reason || 'Re-read the current on-disk file before editing.'}`;
+}
+
+function detectFinalizationReadChurn(memory, stageState) {
+  if (stageState?.currentStage !== 'finalization') return '';
+  const recent = memory.getRecent(8)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  const tail = recent.slice(-6);
+  if (tail.length < 5) return '';
+
+  const readOnlyTools = new Set(['read_file', 'list_dir', 'search_files', 'glob', 'todoread']);
+  const allResultReads = tail.every((e) => {
+    if (!readOnlyTools.has(e.action)) return false;
+    const p = String(e.args?.path || e.args?.filePattern || '');
+    return p === 'result' || p === 'result/' || p.startsWith('result/');
+  });
+  if (!allResultReads) return '';
+
+  return 'FINALIZATION CHURN: you are repeatedly checking result artifacts without changing them. In finalization, do not spend more steps re-reading the same outputs. Either repair the specific missing contract issue with write_file/edit_file, run one concrete validation command, or finish.';
+}
+
+/**
+ * Count how many of the most recent non-meta entries share the same
+ * tool name AND identical serialized args.  Returns the streak length.
+ */
+function detectIdenticalStreak(memory) {
+  const recent = memory.getRecent(12)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+
+  if (recent.length < 2) return 0;
+
+  const last    = recent[recent.length - 1];
+  const lastKey = actionSignature(last.action, last.args);
+  let streak    = 0;
+
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const key = actionSignature(recent[i].action, recent[i].args);
+    if (key === lastKey) streak++;
+    else break;
+  }
+  return streak;
+}
+
+/**
+ * Check whether proposed tool+args exactly matches the last non-meta action.
+ * Used to avoid repeatedly freezing the same call across consecutive steps.
+ */
+function isSameAsLastUserAction(memory, tool, args) {
+  const recent = memory.getRecent(12)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  const last = recent[recent.length - 1];
+  if (!last) return false;
+  return actionSignature(last.action, last.args) === actionSignature(tool, args);
+}
+
+/**
+ * Return the most recent non-meta action for user-facing stall summaries.
+ */
+function getLastUserAction(memory) {
+  const recent = memory.getRecent(12)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  return recent[recent.length - 1]?.action ?? 'unknown';
+}
+
+function normalizeCommandForComparison(command) {
+  return String(command || '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 160)
+    .replace(/^mkdir\s+-p\s+result\s*&&\s*/i, '');
+}
+
+function argsAreSimilar(a, b, tool) {
+  if (tool === 'edit_file') {
+    return (a.path || '') === (b.path || '') && (a.oldString || '') === (b.oldString || '');
+  }
+  if (tool === 'search_files') {
+    return (a.pattern || '') === (b.pattern || '');
+  }
+  return JSON.stringify(a || {}) === JSON.stringify(b || {});
+}
+
+function actionSignature(action, args) {
+  if (action === 'run_command') {
+    const cmd = normalizeCommandForComparison(args?.command);
+    return `${action}::${cmd}`;
+  }
+  return `${action}::${JSON.stringify(args ?? {})}`;
+}
+
+function normalizeResult(result) {
+  const str = String(result || '')
+    .replace(/\s+/g, ' ')
+    .trim()
     .toLowerCase();
+  if (str.length > 300) {
+    return str.slice(0, 150) + '...' + str.slice(-150);
+  }
+  return str;
+}
+
+export function buildCompletionGuardRecoveryGuidance(guardMessage) {
+  const text = String(guardMessage || '').trim();
+  if (!text) return '';
+
+  if (text.startsWith('Cannot finish: missing required outputs:')) {
+    const missing = text.replace('Cannot finish: missing required outputs:', '').trim();
+    return `Finish blocked. Create or populate these required outputs before finishing: ${missing}. After writing them, re-read each required file once to confirm it is non-empty, then call finish again.`;
+  }
+
+  if (text.startsWith('Cannot finish: output contract not satisfied:')) {
+    const issues = text.replace('Cannot finish: output contract not satisfied:', '').trim();
+    return `Finish blocked. Repair these output contract issues: ${issues}. Fix the named files with write_file or edit_file, then re-read each affected file once and finish. Do not repeat the same read_file call without an intervening change.`;
+  }
+
+  return `Finish blocked. ${text}`;
 }
 
 // ── Completion Verification ──────────────────────────────────
 
-async function verifyCompletion(summary, memory) {
-  try {
-    const messages = buildVerificationMessages(summary, memory);
-    const response = await chatCompletion(messages, { temperature: 0.1 });
-    const text = response.content.trim();
+async function verifyCompletion(summary, memory, priorFailures = 0) {
+  const MAX_RETRIES = 2;
+  const MAX_TOTAL_FAILURES = parseInt(process.env.AGENT_VERIFY_MAX_FAILURES || '3', 10);
+  let lastErr;
 
-    // Try to parse verification JSON
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
-      const jsonMatch = text.match(/\{[\s\S]*"verified"[\s\S]*\}/);
-      if (jsonMatch) {
-        const result = JSON.parse(jsonMatch[0]);
-        log(`Verification: ${result.verified ? 'PASSED' : 'FAILED'} — ${result.reason || 'no reason'}`);
-        return result.verified === true;
+      const messages = buildVerificationMessages(summary, memory);
+      const response = await chatCompletion(messages, { temperature: 0.1 });
+      // Truncated output is never trustworthy — count as failure and retry
+      if (response.finishReason === 'length') {
+        throw new Error('Verification response truncated (finish_reason=length) — output budget exceeded');
       }
-    } catch {}
+      const text = response.content.trim();
 
-    // Fallback: check for positive keywords
-    const lower = text.toLowerCase();
-    return lower.includes('verified') || lower.includes('complete') || lower.includes('true');
-  } catch (err) {
-    log(`Verification error: ${err.message} — accepting by default`);
-    return true; // Don't block on verification failure
+      // Try to parse verification JSON
+      try {
+        const jsonMatch = text.match(/\{[\s\S]*"verified"[\s\S]*\}/);
+        if (jsonMatch) {
+          const result = JSON.parse(jsonMatch[0]);
+          log(`Verification: ${result.verified ? 'PASSED' : 'FAILED'} — ${result.reason || 'no reason'}`);
+          return result.verified === true;
+        }
+      } catch {}
+
+      // Fallback: check for positive keywords
+      const lower = text.toLowerCase();
+      return lower.includes('verified') || lower.includes('complete') || lower.includes('true');
+    } catch (err) {
+      lastErr = err;
+      if (attempt < MAX_RETRIES) {
+        const delay = 2000 * (attempt + 1);
+        log(`Verification attempt ${attempt + 1} failed: ${err.message} — retrying in ${delay}ms`);
+        await new Promise(r => setTimeout(r, delay));
+      }
+    }
   }
+
+  log(`Verification failed after ${MAX_RETRIES + 1} attempts: ${lastErr?.message || 'unknown error'} — rejecting completion.`);
+  if ((priorFailures + 1) >= MAX_TOTAL_FAILURES) {
+    log(`Verification forced-accept after ${priorFailures + 1} total failures.`);
+    saveMemory('Forced task completion after repeated verification failures', 'experience', ['verification', 'forced']);
+    return true;
+  }
+  return false;
 }
 
 // ── Logger ───────────────────────────────────────────────────

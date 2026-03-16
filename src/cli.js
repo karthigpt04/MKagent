@@ -8,6 +8,108 @@ import config from './config.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
+/**
+ * Query the vLLM /v1/models endpoint to discover the model's real max_model_len,
+ * then scale all context-dependent config parameters proportionally.
+ * Only runs if the user has NOT set AGENT_CONTEXT_WINDOW explicitly.
+ */
+async function autoDetectAndScale() {
+  // If user didn't pin the context window, try to detect it from the server
+  if (!process.env.AGENT_CONTEXT_WINDOW) {
+    let detected = null;
+
+    // Strategy 1: Read max_model_len from /v1/models (works with native vLLM)
+    try {
+      const res = await fetch(`${config.baseURL}/models`, {
+        headers: { Authorization: `Bearer ${config.apiKey}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const modelInfo = data.data?.find(m => m.id === config.model) || data.data?.[0];
+        detected = modelInfo?.max_model_len;
+        if (typeof detected !== 'number' || detected <= 0) detected = null;
+      }
+    } catch {
+      // Server not reachable — keep default
+    }
+
+    // Strategy 2: Probe with absurd max_tokens to extract limit from 400 error.
+    // Many gateways (ollama-gateway, litellm) strip max_model_len from /v1/models
+    // but the underlying vLLM still returns it in error messages.
+    if (!detected) {
+      try {
+        const probeRes = await fetch(`${config.baseURL}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${config.apiKey}`,
+          },
+          body: JSON.stringify({
+            model: config.model,
+            messages: [{ role: 'user', content: 'hi' }],
+            max_tokens: 999999,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!probeRes.ok) {
+          const errBody = await probeRes.text();
+          // Parse patterns like "max_model_len=16384" or "max_total_tokens=16384"
+          // or "context length is only 16384 tokens"
+          const match = errBody.match(/max_model_len[=:]?\s*(\d+)/)
+            || errBody.match(/max_total_tokens[=:]?\s*(\d+)/)
+            || errBody.match(/context length is(?: only)?\s*(\d+)/);
+          if (match) {
+            detected = parseInt(match[1], 10);
+            if (detected <= 0) detected = null;
+          }
+        }
+      } catch {
+        // Probe failed — keep default
+      }
+    }
+
+    if (detected) {
+      config.contextWindow = detected;
+      scaleToContextWindow(detected);
+      console.error(`[auto-detect] max_model_len=${detected}`);
+    }
+  }
+}
+
+/**
+ * Scale memory/compaction/output parameters to fit within the given context window.
+ * Formula rationale:
+ *   - Reserve 70% of context for input (static prompt + working memory)
+ *   - Static prompt ≈ 6500 tokens (identity, task, plan, learnings)
+ *   - Each working memory entry ≈ 250 tokens
+ *   - Output budget: 17–20% of context window, capped at 8192
+ */
+function scaleToContextWindow(ctxTokens) {
+  const STATIC_TOKENS = 6500;       // approximate fixed overhead per step
+  const TOKENS_PER_ENTRY = 250;     // average working memory entry cost
+  const INPUT_FRACTION = 0.70;      // portion of context reserved for input
+  const CHARS_PER_TOKEN = 3;        // conservative estimate for code-heavy content
+
+  // Only override if env vars not set (respect explicit user config)
+  if (!process.env.AGENT_MAX_OUTPUT) {
+    config.maxOutputTokens = Math.min(8192, Math.max(1024, Math.floor(ctxTokens * 0.18)));
+  }
+  if (!process.env.AGENT_MEMORY_WINDOW) {
+    const inputBudgetTokens = ctxTokens * INPUT_FRACTION - STATIC_TOKENS;
+    config.workingMemoryWindow = Math.min(50, Math.max(6, Math.floor(inputBudgetTokens / TOKENS_PER_ENTRY)));
+  }
+  if (!process.env.AGENT_COMPACT_THRESHOLD) {
+    // Threshold in chars — trigger compaction when old working memory exceeds this
+    const memBudgetChars = (ctxTokens * INPUT_FRACTION - STATIC_TOKENS) * CHARS_PER_TOKEN;
+    config.compactionThresholdChars = Math.max(4000, Math.floor(memBudgetChars * 0.6));
+  }
+  if (!process.env.AGENT_COMPACT_INTERVAL) {
+    // Compact more often on small contexts, less often on large ones
+    config.compactionIntervalSteps = Math.min(30, Math.max(7, Math.floor(ctxTokens / 1600)));
+  }
+}
+
 const HELP = `
 Advanced Agent Loop — Autonomous agent. No framework. Pure loop + file-based state.
 
@@ -21,7 +123,7 @@ Options:
   --resume, -r          Resume from .agent/checkpoint.json
   --workspace, -w DIR   Set workspace directory (default: cwd)
   --task-file, -f FILE  Read task description from file
-  --max-steps N         Override max steps (default: ${config.maxSteps})
+  --max-steps N         Override max steps (default: ${config.maxSteps > 0 ? config.maxSteps : 'disabled'})
   --help, -h            Show this help
   --dry-run             Show what would happen without executing
 
@@ -41,9 +143,13 @@ Persistence:
 Environment:
   AGENT_BASE_URL        LLM endpoint (default: ${config.baseURL})
   AGENT_MODEL           Model name (default: ${config.model})
-  AGENT_MAX_STEPS       Max loop steps (default: ${config.maxSteps})
+  AGENT_MAX_STEPS       Max loop steps (default: ${config.maxSteps > 0 ? config.maxSteps : 'disabled'})
   AGENT_CONTEXT_WINDOW  Context window size (default: ${config.contextWindow})
 `;
+
+function formatMaxSteps(value) {
+  return value > 0 ? String(value) : 'disabled';
+}
 
 async function main() {
   const args = process.argv.slice(2);
@@ -104,6 +210,19 @@ async function main() {
       process.exit(1);
     }
     task = fs.readFileSync(abs, 'utf-8').trim();
+
+    // If task file is markdown (.md), copy it into .agent/ as a reference file
+    // so the agent can read the full content without it bloating the prompt.
+    if (taskFile.endsWith('.md')) {
+      const agentDir = path.resolve(workspace, config.agentDir);
+      fs.mkdirSync(agentDir, { recursive: true });
+      const refName = path.basename(taskFile);
+      const refPath = path.resolve(agentDir, `task-reference-${refName}`);
+      fs.copyFileSync(abs, refPath);
+      // Store the reference path relative to workspace so context.js can use it
+      const relRef = path.relative(workspace, refPath);
+      task = `__MD_TASK_REF__:${relRef}\n${task}`;
+    }
   } else if (positional.length > 0) {
     task = positional.join(' ');
   }
@@ -118,7 +237,7 @@ async function main() {
     console.log('=== DRY RUN ===');
     console.log(`Task: ${task}`);
     console.log(`Workspace: ${workspace}`);
-    console.log(`Max steps: ${config.maxSteps}`);
+    console.log(`Max steps: ${formatMaxSteps(config.maxSteps)}`);
     console.log(`Model: ${config.model}`);
     console.log(`Resume: ${resume}`);
     console.log('');
@@ -129,6 +248,9 @@ async function main() {
     process.exit(0);
   }
 
+  // Auto-detect model context window and scale config proportionally
+  await autoDetectAndScale();
+
   // Banner
   console.error('╔══════════════════════════════════════════════════╗');
   console.error('║            Advanced Agent Loop                   ║');
@@ -136,7 +258,9 @@ async function main() {
   console.error('║  No framework. Pure loop. Maximum stability.     ║');
   console.error('╚══════════════════════════════════════════════════╝');
   console.error(`Task: ${task.slice(0, 100)}${task.length > 100 ? '...' : ''}`);
-  console.error(`Max steps: ${config.maxSteps} | Model: ${config.model}`);
+  const profileNote = config.modelProfile?.notes ? ` (${config.modelProfile.notes.split('.')[0]})` : '';
+  console.error(`Max steps: ${formatMaxSteps(config.maxSteps)} | Model: ${config.model}${profileNote}`);
+  console.error(`Context: ${config.contextWindow} tokens | Output: ${config.maxOutputTokens} | Memory window: ${config.workingMemoryWindow} | Compact every: ${config.compactionIntervalSteps} steps`);
   console.error('Features: identity layer, memory flush, skill creation, focus chain');
   console.error('');
 

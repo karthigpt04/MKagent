@@ -12,17 +12,20 @@
 //   Layer 5: Guidance    — Focus prompts, error warnings, step instructions
 
 import config from './config.js';
-import { readTask, readContextSummary, readLearnings, readFilesTouched, readFocusChain } from './state.js';
+import { readTask, readContextSummary, readLearnings, readFilesTouched, readFocusChain, readRecoveryEvents } from './state.js';
 import { getPlanStatusSummary, getCurrentSubtask } from './plan.js';
 import { TOOL_DEFINITIONS } from './tools.js';
 import { getSkillToolDefinitions, getSkillsSummary } from './skills.js';
 import { buildIdentityBlock, buildRecoveryPrompt, buildFlushPrompt } from './identity.js';
 import { getRecentMemories, getMemorySummary } from './memory-store.js';
+import { getRuntimeStatusBlock } from './stages.js';
 
 // ── System Prompt ──────────────────────────────────────────────
 
-function buildSystemPrompt(identityBlock) {
-  const allTools = [...TOOL_DEFINITIONS, ...getSkillToolDefinitions()];
+function buildSystemPrompt(identityBlock, routedTools = null) {
+  // Use routed tool subset if provided by the router, otherwise inject all tools.
+  // Routed tools cap at 4 per step, keeping the prompt within the context budget.
+  const allTools = routedTools ?? [...TOOL_DEFINITIONS, ...getSkillToolDefinitions()];
   const toolDocs = allTools.map(t => ({
     name: t.function.name,
     description: t.function.description,
@@ -46,15 +49,28 @@ function buildSystemPrompt(identityBlock) {
 8. **Write it down** — If it matters, save it to a file. Mental notes don't survive compaction.
 9. Use \`save_memory\` to persist important discoveries to your memory system.
 10. Use \`create_skill\` to create reusable tools when you find yourself repeating patterns.
-11. \`think\` is for hard problems only. Use it ONLY in these three cases:
+11. **ES Modules**: This workspace uses \`"type": "module"\` in package.json. Always use \`import\`/\`export\` syntax. NEVER use \`require()\` or \`module.exports\`. Use \`.js\` extensions in relative imports (e.g. \`import { x } from './math.js'\`).
+12. Keep your "thought" field brief (1-2 sentences). Do NOT write long explanations inside \`<think>\` blocks — the output token budget is limited.
+13. \`think\` is for hard problems only. Use it ONLY in these three cases:
     (a) Debugging a non-obvious error that spans multiple files or systems — when the root cause is not immediately clear.
     (b) Choosing between two mutually exclusive approaches before a destructive or hard-to-reverse action (e.g., overwriting a file, running a migration).
     (c) Planning a chain of 5+ tightly interdependent steps before starting any of them.
     NEVER use \`think\` for: reading a file, writing a file, running a command, listing a directory, updating the plan, or any task you can complete in under 3 steps. The \`thought\` field in your JSON already covers those cases — it is free reasoning that costs no extra step.
     HARD RULE: You may NEVER call \`think\` twice in a row. After one \`think\` step, the very next step MUST be a concrete action (read_file, write_file, run_command, update_plan, finish, etc.). If you catch yourself wanting to think again, you are stalling — act instead.
+14. Finalization discipline: once you are verifying final artifacts, do not keep re-reading the same output files. After one or two checks, you must do one of these: (a) repair a specific artifact with \`write_file\` or \`edit_file\`, (b) run one concrete validation command, (c) update the plan with the exact blocker, or (d) call \`finish\` if contracts are already satisfied.
+15. Evidence discipline: never claim a command, test, package, framework, or artifact succeeded unless it is supported by actual file content or a successful command result in the current run. If the evidence is missing, gather it or report the uncertainty as WARN/FAIL.
 
 ## Available Tools
 ${JSON.stringify(toolDocs, null, 2)}
+
+## Tool Name Quick Reference
+Exact names only — the model may not see all categories on every step:
+- **Files**: \`read_file\`, \`write_file\`, \`edit_file\`, \`list_dir\`, \`search_files\`, \`glob\`, \`patch\`
+- **Shell**: \`run_command\`
+- **Plan/Finish**: \`think\`, \`finish\`, \`update_plan\`, \`todowrite\`, \`todoread\`, \`add_learning\`
+- **Memory**: \`save_memory\`, \`search_memory\`
+- **Web**: \`webfetch\`, \`websearch\`, \`lsp\`
+- **Skills**: \`create_skill\`
 
 ## Response Format
 Output EXACTLY ONE raw JSON object. No prose before or after it. No markdown code fences.
@@ -73,7 +89,8 @@ function getFocusChainBlock() {
   const chain = readFocusChain();
   if (!chain || chain.includes('no focus items set')) return '';
 
-  const items = chain.split('\n').filter(l => l.match(/^[-*]\s+\[[ xX]\]/));
+  // Parse checkboxes from focus chain
+  const items = chain.split('\n').filter(l => l.match(/^(\s*[-*]|\s*\d+\.)\s+\[[ xX]\]/));
   if (items.length === 0) return '';
 
   const pending = items.filter(l => l.match(/^[-*]\s+\[ \]/));
@@ -84,40 +101,61 @@ function getFocusChainBlock() {
 
 // ── Focus Prompts ──────────────────────────────────────────────
 
+function formatStepWindow(step) {
+  return config.maxSteps > 0 ? `${step}/${config.maxSteps}` : `${step}/unbounded`;
+}
+
 function getFocusPrompt(step, currentSubtask) {
-  if (step <= 20) return '';
+  if (step <= 20) return ''; // Fresh, no reminder needed
 
   const task = currentSubtask
     ? `Current subtask: "${currentSubtask.task}" (Phase: ${currentSubtask.phase})`
     : 'No specific subtask — check the plan.';
 
   if (step <= 50) {
-    return `\n📋 Step ${step}/${config.maxSteps}. ${task}`;
+    return `\n📋 Step ${formatStepWindow(step)}. ${task}`;
   }
 
   if (step <= 100) {
-    return `\n⚠️ FOCUS CHECK — Step ${step}/${config.maxSteps}. ${task}\nYou've been working for ${step} steps. Stay focused on the current subtask. If blocked, mark it and move on.`;
+    return `\n⚠️ FOCUS CHECK — Step ${formatStepWindow(step)}. ${task}\nYou've been working for ${step} steps. Stay focused on the current subtask. If blocked, mark it and move on.`;
   }
 
   if (step <= 250) {
-    return `\n🚨 DRIFT WARNING — Step ${step}/${config.maxSteps}. ${task}\nYou are ${step} steps in. Complete your current subtask NOW or mark it blocked.`;
+    return `\n🚨 DRIFT WARNING — Step ${formatStepWindow(step)}. ${task}\nYou are ${step} steps in. Complete your current subtask NOW or mark it blocked.`;
   }
 
-  return `\n🔴 LONG RUN — Step ${step}/${config.maxSteps}. ${task}\nDeep in a long session. Trust your memory files. Check plan.md. Stay on track.`;
+  return `\n🔴 LONG RUN — Step ${formatStepWindow(step)}. ${task}\nDeep in a long session. Trust your memory files. Check plan.md. Stay on track.`;
 }
 
 // ── Context Summary Bounding ───────────────────────────────────
 
-const SUMMARY_INJECT_HEAD_CHARS = 800;
-const SUMMARY_INJECT_TAIL_CHARS = 1000;
-const SUMMARY_INJECT_MAX_CHARS = SUMMARY_INJECT_HEAD_CHARS + SUMMARY_INJECT_TAIL_CHARS;
-
+/**
+ * Inject a bounded slice of the context summary to prevent prompt bloat.
+ * Preserves the head (task anchor, files changed) and tail (where I left off),
+ * inserting a truncation marker in the middle when needed.
+ *
+ * @param {string} summary
+ * @returns {string}
+ */
 function boundContextSummary(summary) {
-  if (summary.length <= SUMMARY_INJECT_MAX_CHARS) return summary;
-  const head = summary.slice(0, SUMMARY_INJECT_HEAD_CHARS);
-  const tail = summary.slice(-SUMMARY_INJECT_TAIL_CHARS);
-  const skipped = summary.length - SUMMARY_INJECT_HEAD_CHARS - SUMMARY_INJECT_TAIL_CHARS;
+  // Scale summary budget with context window:
+  // 12k → ~1800 chars total; 32k → ~4000; 128k → ~12000
+  const budget = Math.min(24000, Math.max(1800, Math.floor(config.contextWindow * 0.15)));
+  const headChars = Math.floor(budget * 0.45);
+  const tailChars = budget - headChars;
+
+  if (summary.length <= budget) return summary;
+  const head = summary.slice(0, headChars);
+  const tail = summary.slice(-tailChars);
+  const skipped = summary.length - headChars - tailChars;
   return `${head}\n\n... [${skipped} chars truncated — see context-summary.md for full history] ...\n\n${tail}`;
+}
+
+function getCompactionAnnotation(summary) {
+  if (String(summary || '').includes('compaction_mode=fallback')) {
+    return '⚠️ This context summary was generated by fallback compaction mode. Re-verify critical details from source files.';
+  }
+  return '';
 }
 
 // ── Stale File Alerts ──────────────────────────────────────────
@@ -126,11 +164,13 @@ function getStaleFileAlerts() {
   const tracked = readFilesTouched();
   const alerts = [];
 
-  for (const [filePath, readInfo] of Object.entries(tracked.reads || {})) {
-    const writeInfo = tracked.writes?.[filePath];
-    if (writeInfo && writeInfo.lastWrite > readInfo.lastRead) {
-      alerts.push(`⚠️ ${filePath} was modified since you last read it. Re-read before editing.`);
-    }
+  for (const [filePath, freshness] of Object.entries(tracked.freshness || {})) {
+    if (!freshness || typeof freshness !== 'object') continue;
+    if (!freshness.requiresRereadBeforeEdit && !freshness.staleSummaryClaims) continue;
+    const reasons = [];
+    if (freshness.requiresRereadBeforeEdit) reasons.push('current file must be re-read before further edits');
+    if (freshness.staleSummaryClaims) reasons.push('older summary claims about this file may be stale');
+    alerts.push(`⚠️ ${filePath}: ${reasons.join('; ')}.`);
   }
 
   return alerts.length > 0 ? '\n## Stale File Alerts\n' + alerts.join('\n') : '';
@@ -138,10 +178,14 @@ function getStaleFileAlerts() {
 
 // ── Think Guard ───────────────────────────────────────────────
 
+/**
+ * Returns a hard warning if the last working-memory entry was `think`.
+ * Prevents the agent from issuing two consecutive think steps.
+ */
 function getThinkGuard(memory) {
   const recent = memory.getRecent(1);
   if (recent.length > 0 && recent[0].action === 'think') {
-    return '🚫 THINK GUARD: You just called think. You MUST take a concrete action this step (read_file, write_file, run_command, update_plan, finish, etc.). Do NOT call think again.';
+    return `🚫 THINK GUARD: You just called think. You MUST take a concrete action this step (read_file, write_file, run_command, update_plan, finish, etc.). Do NOT call think again.`;
   }
   return '';
 }
@@ -167,6 +211,16 @@ function getErrorWarning(consecutiveErrors, lastErrorTool) {
 /**
  * Build the full messages array for the LLM.
  * 5-layer context assembly: Identity → Knowledge → State → Session → Guidance.
+ *
+ * @param {Object} opts
+ * @param {number} opts.step - Current step number
+ * @param {import('./memory.js').WorkingMemory} opts.memory - Working memory
+ * @param {number} opts.consecutiveErrors - Error count
+ * @param {string} opts.lastErrorTool - Last tool that errored
+ * @param {boolean} opts.postCompaction - Whether we just recovered from compaction
+ * @param {boolean} opts.preCompactionFlush - Whether to inject flush prompt
+ * @param {string} opts.runtimeGuidance - Runtime loop guidance (soft anti-stall hints)
+ * @returns {Array<{role:string, content:string}>}
  */
 export function buildMessages({
   step,
@@ -176,6 +230,12 @@ export function buildMessages({
   postCompaction = false,
   preCompactionFlush = false,
   runtimeGuidance = '',
+  stageGuidance = '',
+  stageState = null,
+  workspace = '',
+  lastCompactionStep = 0,
+  compactionCount = 0,
+  routedTools = null,   // optional: routed tool subset from router.js (max 4 definitions)
 }) {
   const task = readTask();
   const contextSummary = readContextSummary();
@@ -183,94 +243,212 @@ export function buildMessages({
   const planStatus = getPlanStatusSummary();
   const currentSubtask = getCurrentSubtask();
 
+  // ── Layer 1: Identity (always present, survives compaction) ──
   const identityBlock = buildIdentityBlock();
-  const systemPrompt = buildSystemPrompt(identityBlock);
+  const systemPrompt = buildSystemPrompt(identityBlock, routedTools);
 
+  // ── Build user message from structured sections ──────────────
   const sections = [];
 
-  // Layer 2: Knowledge
-  sections.push(`## Your Task\n${task || 'No task specified.'}`);
+  // ── Layer 2: Knowledge ──────────────────────────────────────
+  // Task — scale truncation limit with context window
+  // 12k model → 2000 chars; 32k → 5000; 128k → no truncation needed
+  const MAX_TASK_CHARS = parseInt(process.env.AGENT_MAX_TASK_CHARS || '0', 10) ||
+    Math.min(32000, Math.max(2000, Math.floor(config.contextWindow * 0.25)));
+  const taskText = task || 'No task specified.';
+  const taskDisplay = taskText.length > MAX_TASK_CHARS
+    ? `${taskText.slice(0, MAX_TASK_CHARS)}\n... [truncated — full task in .agent/task.md]`
+    : taskText;
+  sections.push(`## Your Task\n${taskDisplay}`);
 
+  // Skills summary
   const skillsStatus = getSkillsSummary();
   if (skillsStatus !== 'No custom skills loaded.') {
     sections.push(`## Custom Skills Available\n${skillsStatus}`);
   }
 
+  // Memory summary
   const memSummary = getMemorySummary();
   if (memSummary !== 'No persistent memories yet.') {
     sections.push(`## Memory Status\n${memSummary}`);
   }
 
-  // Layer 3: State
+  // ── Layer 3: State ──────────────────────────────────────────
+  // Plan status
   sections.push(`## Plan Status\n${planStatus}`);
 
+  if (stageState && workspace) {
+    const recentRecoveryEvent = readRecoveryEvents().slice(-1)[0] || null;
+    const recoverySummary = recentRecoveryEvent
+      ? `${recentRecoveryEvent.type}: ${recentRecoveryEvent.correctiveAction}`
+      : '';
+    const exposedToolNames = (routedTools ?? [...TOOL_DEFINITIONS, ...getSkillToolDefinitions()])
+      .map(t => t.function.name);
+    const runtimeStatus = getRuntimeStatusBlock(stageState, workspace, {
+      compactionCount,
+      recentRecoveryRule: recoverySummary,
+      availableTools: exposedToolNames,
+    });
+    if (runtimeStatus) sections.push(runtimeStatus);
+  }
+
+  // Focus chain (human-set priorities)
   const focusChain = getFocusChainBlock();
   if (focusChain) sections.push(focusChain);
 
+  // Context summary (compacted history) — injected with head+tail bounds
   if (contextSummary) {
-    sections.push(`## Previous Work Summary\n${boundContextSummary(contextSummary)}`);
+    const annotation = getCompactionAnnotation(contextSummary);
+    const body = boundContextSummary(contextSummary);
+    sections.push(`## Previous Work Reference\nReference only. Do NOT summarize this section back to the user. Use it only to choose the next concrete tool call.\n${annotation ? annotation + '\n\n' : ''}${body}`);
+    const gap = step - (lastCompactionStep || 0);
+    if (gap > 30) {
+      sections.push(`⚠️ Context summary is ${gap} steps old. Re-check plan and key files before major edits.`);
+    }
   }
 
+  // Learnings
   if (learnings && learnings.trim() !== '# Learnings\n') {
     const notes = learnings.replace('# Learnings\n', '').trim();
     if (notes) sections.push(`## Key Learnings\n${notes}`);
   }
 
+  // Recent persistent memories (today's log)
   const recentMem = getRecentMemories(3);
   if (recentMem) sections.push(recentMem);
 
-  // Layer 4: Session
+  // ── Layer 4: Session ────────────────────────────────────────
+  // Recent actions (working memory)
   const recentContext = memory.formatForContext();
   if (recentContext) {
     sections.push(`## Recent Actions\n${recentContext}`);
   }
 
+  // Stale file alerts
   const staleAlerts = getStaleFileAlerts();
   if (staleAlerts) sections.push(staleAlerts);
 
-  // Layer 5: Guidance
-  if (postCompaction) {
-    sections.push(buildRecoveryPrompt());
+  // ── Layer 5: Guidance ───────────────────────────────────────
+  // Post-compaction recovery prompt — suppressed when agent is in active repair mode
+  // (narrativeRecoverySuppressed=true) to avoid adding noise while the model fixes a
+  // specific broken artifact.
+  if (postCompaction && !stageState?.narrativeRecoverySuppressed) {
+    const lastAction = memory.getRecent(1)[0]?.action;
+    const editActions = new Set(['write_file', 'edit_file', 'patch']);
+    if (!editActions.has(lastAction)) {
+      sections.push(buildRecoveryPrompt());
+      if (stageState && workspace) {
+        const recentRecoveryEvent = readRecoveryEvents().slice(-1)[0] || null;
+        const runtimeStatus = getRuntimeStatusBlock(stageState, workspace, {
+          compactionCount,
+          recentRecoveryRule: recentRecoveryEvent
+            ? `${recentRecoveryEvent.type}: ${recentRecoveryEvent.correctiveAction}`
+            : '',
+        });
+        sections.push(`## Post-Compaction Anchor\nResume from runtime truth, not memory reconstruction.\nDo NOT narrate or summarize this anchor. Use it to pick one concrete next tool call.\n${runtimeStatus}`);
+      }
+    } else {
+      sections.push('Context was compacted. Continue your current file operation carefully.');
+    }
   }
 
+  // Pre-compaction flush prompt
   if (preCompactionFlush) {
     sections.push(buildFlushPrompt());
   }
 
+  // Think guard (hard block on consecutive think calls)
   const thinkGuard = getThinkGuard(memory);
   if (thinkGuard) sections.push(thinkGuard);
 
+  // Error warnings
   const errorWarning = getErrorWarning(consecutiveErrors, lastErrorTool);
   if (errorWarning) sections.push(errorWarning);
 
+  // Focus prompt
   const focus = getFocusPrompt(step, currentSubtask);
   if (focus) sections.push(focus);
 
+  // Runtime guidance from loop heuristics (soft, non-blocking)
   if (runtimeGuidance) {
     sections.push(`## Runtime Guidance\n${runtimeGuidance}`);
   }
 
-  sections.push(`\n---\nStep ${step}/${config.maxSteps}. What's your next action? Respond with JSON: { "thought": "...", "tool": "...", "args": {...} }`);
+  if (stageGuidance) {
+    sections.push(`## Stage Guidance\n${stageGuidance}`);
+  }
+
+  // Step instruction
+  sections.push(`\n---\nStep ${formatStepWindow(step)}. What's your next action? Respond with JSON: { "thought": "...", "tool": "...", "args": {...} }`);
+
+  // ── Hard budget enforcement ──────────────────────────────────
+  // Ensure the total prompt fits within (contextWindow - maxOutputTokens).
+  // If it doesn't, progressively drop the longest optional sections.
+  // Uses ~3.5 chars/token as a conservative estimate.
+  const CHARS_PER_TOKEN = 3.5;
+  const maxInputTokens = config.contextWindow - config.maxOutputTokens;
+  const maxInputChars = Math.floor(maxInputTokens * CHARS_PER_TOKEN);
+
+  let userContent = sections.join('\n\n');
+  let totalChars = systemPrompt.length + userContent.length;
+
+  if (totalChars > maxInputChars) {
+    // Drop sections from heaviest to lightest: context summary, learnings, memory status
+    const droppableTags = ['## Previous Work Reference', '## Key Learnings', '## Memory Status', '## Custom Skills Available'];
+    for (const tag of droppableTags) {
+      if (totalChars <= maxInputChars) break;
+      const idx = sections.findIndex(s => s.startsWith(tag));
+      if (idx !== -1) {
+        sections.splice(idx, 1);
+        userContent = sections.join('\n\n');
+        totalChars = systemPrompt.length + userContent.length;
+      }
+    }
+
+    // If still over budget, truncate the Recent Actions section
+    if (totalChars > maxInputChars) {
+      const actionsIdx = sections.findIndex(s => s.startsWith('## Recent Actions'));
+      if (actionsIdx !== -1) {
+        const excess = totalChars - maxInputChars;
+        const original = sections[actionsIdx];
+        const trimTo = Math.max(200, original.length - excess - 100);
+        sections[actionsIdx] = original.slice(0, trimTo) + '\n... [trimmed to fit context window]';
+        userContent = sections.join('\n\n');
+        totalChars = systemPrompt.length + userContent.length;
+      }
+    }
+  }
 
   return [
     { role: 'system', content: systemPrompt },
-    { role: 'user', content: sections.join('\n\n') },
+    { role: 'user', content: userContent },
   ];
 }
 
 /**
  * Build a verification prompt to double-check completion.
+ * Uses recent actions as evidence, not just plan status (plan may be stale).
+ * @param {string} taskSummary - What the agent claims it accomplished
+ * @param {import('./memory.js').WorkingMemory} memory - Working memory with recent actions
  */
 export function buildVerificationMessages(taskSummary, memory) {
   const task = readTask();
   const planStatus = getPlanStatusSummary();
 
-  const recentActions = memory
-    ? memory.getRecent(8).map(e => {
-      const resultSnippet = (e.result || '').slice(0, 200);
-      return `- Step ${e.step}: ${e.action}${e.error ? ' (ERROR)' : ''} → ${resultSnippet}`;
-    }).join('\n')
-    : 'No action history available.';
+  // Include recent actions as evidence of actual work done
+  const recentActions = memory ? memory.getRecent(8).map(e => {
+    const resultSnippet = (e.result || '').slice(0, 200);
+    return `- Step ${e.step}: ${e.action}${e.error ? ' (ERROR)' : ''} → ${resultSnippet}`;
+  }).join('\n') : 'No action history available.';
+
+  const filesModified = memory ? [...new Set(memory.entries
+    .filter(e => ['write_file', 'edit_file', 'patch'].includes(e.action) && !e.error)
+    .map(e => e.args?.path)
+    .filter(Boolean))] : [];
+  const commandsSucceeded = memory ? memory.entries
+    .filter(e => e.action === 'run_command' && !e.error)
+    .slice(-10)
+    .map(e => `${e.args?.command || ''} => ${(e.result || '').slice(0, 120)}`) : [];
 
   return [
     {
@@ -279,7 +457,7 @@ export function buildVerificationMessages(taskSummary, memory) {
     },
     {
       role: 'user',
-      content: `## Original Task\n${task}\n\n## Plan Status\n${planStatus}\n\n## Recent Actions (evidence of work done)\n${recentActions}\n\n## Agent's Completion Summary\n${taskSummary}\n\n---\nBased on the ACTUAL ACTIONS and their results, is this task complete? The plan checkboxes may be stale — focus on whether the work was actually done (files created, commands run successfully, tests passing, etc).`,
+      content: `## Original Task\n${task}\n\n## Plan Status\n${planStatus}\n\n## Recent Actions (evidence of work done)\n${recentActions}\n\n## Files Modified\n${filesModified.length ? filesModified.join('\n') : 'none'}\n\n## Successful Commands\n${commandsSucceeded.length ? commandsSucceeded.join('\n') : 'none'}\n\n## Agent's Completion Summary\n${taskSummary}\n\n---\nBased on the ACTUAL ACTIONS and their results, is this task complete? The plan checkboxes may be stale — focus on whether the work was actually done (files created, commands run successfully, tests passing, etc).`,
     },
   ];
 }

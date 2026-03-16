@@ -13,9 +13,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
 import config from './config.js';
 import { getWorkspace } from './state.js';
+import { searchInDirectory } from './tools/utils/native-search.js';
 
 // ── Types ──────────────────────────────────────────────────────
 
@@ -57,23 +57,35 @@ function dailyLogPath() {
  * @param {string[]} tags — Additional searchable tags
  */
 export function saveMemory(content, type = 'experience', tags = []) {
-  const logPath = dailyLogPath();
-  const memDir = path.dirname(logPath);
-  if (!fs.existsSync(memDir)) {
-    fs.mkdirSync(memDir, { recursive: true });
+  try {
+    const logPath = dailyLogPath();
+    const memDir = path.dirname(logPath);
+    if (!fs.existsSync(memDir)) {
+      fs.mkdirSync(memDir, { recursive: true });
+    }
+
+    // Create header if new file
+    if (!fs.existsSync(logPath)) {
+      fs.writeFileSync(logPath, `# Memory Log — ${today()}\n\n`, 'utf-8');
+    }
+
+    const existing = fs.readFileSync(logPath, 'utf-8');
+    const tail = existing.slice(-2000);
+    if (tail.includes(String(content || '').slice(0, 100))) {
+      return 'Memory already saved (deduplicated).';
+    }
+
+    // Full ISO timestamp (date + time) so entries are unambiguous across midnight / multi-day runs
+    const timestamp = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    const tagStr = tags.length > 0 ? ` [${tags.join(', ')}]` : '';
+    const entry = `### ${timestamp} — ${type}${tagStr}\n${content}\n\n`;
+
+    fs.appendFileSync(logPath, entry, 'utf-8');
+    return `Memory saved to ${today()}.md (${type})`;
+  } catch (err) {
+    console.error(`[memory-store] saveMemory failed: ${err.message}`);
+    return `Memory save failed: ${err.message}`;
   }
-
-  // Create header if new file
-  if (!fs.existsSync(logPath)) {
-    fs.writeFileSync(logPath, `# Memory Log — ${today()}\n\n`, 'utf-8');
-  }
-
-  const time = new Date().toISOString().slice(11, 19);
-  const tagStr = tags.length > 0 ? ` [${tags.join(', ')}]` : '';
-  const entry = `### ${time} — ${type}${tagStr}\n${content}\n\n`;
-
-  fs.appendFileSync(logPath, entry, 'utf-8');
-  return `Memory saved to ${today()}.md (${type})`;
 }
 
 // ── Recall (Search) ────────────────────────────────────────────
@@ -96,39 +108,28 @@ export function searchMemory(query, opts = {}) {
   // Search daily logs
   const memDir = path.join(workspace, config.agentDir, 'memory');
   if (fs.existsSync(memDir)) {
-    try {
-      const grepCmd = `grep -rniH '${query.replace(/'/g, "'\\''")}' '${memDir}' 2>/dev/null | head -${maxResults}`;
-      const output = execSync(grepCmd, { encoding: 'utf-8', timeout: 5000 });
-      if (output.trim()) {
-        results.push('## Daily Logs\n' + formatGrepOutput(output, workspace));
-      }
-    } catch {
-      // grep returns exit code 1 on no matches
+    const found = searchInDirectory(memDir, query, { maxResults, filePattern: '*.md' });
+    if (found.length > 0) {
+      results.push('## Daily Logs\n' + formatSearchOutput(found, config.agentDir + '/memory'));
     }
   }
 
   // Search MEMORY.md
   const memoryFile = path.join(workspace, config.memoryFile);
   if (fs.existsSync(memoryFile)) {
-    try {
-      const grepCmd = `grep -niH '${query.replace(/'/g, "'\\''")}' '${memoryFile}' 2>/dev/null`;
-      const output = execSync(grepCmd, { encoding: 'utf-8', timeout: 5000 });
-      if (output.trim()) {
-        results.push('## MEMORY.md\n' + formatGrepOutput(output, workspace));
-      }
-    } catch {}
+    const found = searchInDirectory(workspace, query, { maxResults, filePattern: config.memoryFile });
+    if (found.length > 0) {
+      results.push('## MEMORY.md\n' + formatSearchOutput(found, '.'));
+    }
   }
 
   // Search learnings
   const learningsFile = path.join(workspace, config.agentDir, 'memory', 'learnings.md');
   if (fs.existsSync(learningsFile)) {
-    try {
-      const grepCmd = `grep -niH '${query.replace(/'/g, "'\\''")}' '${learningsFile}' 2>/dev/null`;
-      const output = execSync(grepCmd, { encoding: 'utf-8', timeout: 5000 });
-      if (output.trim()) {
-        results.push('## Learnings\n' + formatGrepOutput(output, workspace));
-      }
-    } catch {}
+    const found = searchInDirectory(path.dirname(learningsFile), query, { maxResults, filePattern: 'learnings.md' });
+    if (found.length > 0) {
+      results.push('## Learnings\n' + formatSearchOutput(found, config.agentDir + '/memory'));
+    }
   }
 
   // Filter by type if specified
@@ -151,10 +152,9 @@ export function searchMemory(query, opts = {}) {
 /**
  * Format grep output to be more readable (strip absolute paths).
  */
-function formatGrepOutput(output, workspace) {
-  return output.split('\n')
-    .filter(line => line.trim())
-    .map(line => line.replace(workspace + '/', ''))
+function formatSearchOutput(results, basePrefix) {
+  return results
+    .map((r) => `${path.posix.join(basePrefix.replace(/\\/g, '/'), r.file)}:${r.line}:${r.text}`)
     .join('\n');
 }
 
@@ -285,29 +285,23 @@ export function extractMemoriesFromEntries(entries) {
     }
 
     // Save plan updates (planning/decision events — durable across compaction)
-    if (entry.action === 'update_plan' && !entry.error) {
-      const planContent = entry.args?.content;
-      const planSnippet = planContent
-        ? String(planContent).slice(0, 200).replace(/\n+/g, ' ')
-        : 'progress/state transition recorded.';
-
+    if (entry.action === 'update_plan' && !entry.error && entry.args?.content) {
+      // Extract just the first 200 chars of plan content as a decision record
+      const planSnippet = String(entry.args.content).slice(0, 200).replace(/\n+/g, ' ');
       memories.push({
         content: `Plan updated at step ${entry.step}: ${planSnippet}`,
         type: 'decision',
-        tags: ['plan', 'decision', 'update_plan'],
+        tags: ['plan', 'update_plan'],
       });
     }
 
     // Save skill creation (durable: skills persist but creation context should survive compaction)
     if (entry.action === 'create_skill' && !entry.error && entry.args?.name) {
-      const desc = entry.args.description
-        ? ` — ${String(entry.args.description).slice(0, 150)}`
-        : '';
-
+      const desc = entry.args.description ? ` — ${String(entry.args.description).slice(0, 150)}` : '';
       memories.push({
         content: `Created skill "${entry.args.name}"${desc}`,
         type: 'decision',
-        tags: ['skill', 'decision', 'create_skill', entry.args.name],
+        tags: ['skill', 'create_skill', entry.args.name],
       });
     }
 
@@ -368,4 +362,31 @@ export function heartbeatMemoryCheck(step, currentTask) {
     'experience',
     ['heartbeat', `step-${step}`]
   );
+
+  // Rotate old daily logs on every heartbeat (cheap: only deletes, no reads)
+  rotateDailyLogs(14);
+}
+
+/**
+ * Delete daily memory logs older than maxDays.
+ * Keeps disk usage bounded on long-running or repeated sessions.
+ */
+function rotateDailyLogs(maxDays = 14) {
+  try {
+    const workspace = getWorkspace();
+    const memDir = path.join(workspace, config.agentDir, 'memory');
+    if (!fs.existsSync(memDir)) return;
+
+    const cutoff = Date.now() - maxDays * 24 * 60 * 60 * 1000;
+    for (const file of fs.readdirSync(memDir)) {
+      if (!file.match(/^\d{4}-\d{2}-\d{2}\.md$/)) continue;
+      const filePath = path.join(memDir, file);
+      const stat = fs.statSync(filePath);
+      if (stat.mtimeMs < cutoff) {
+        fs.unlinkSync(filePath);
+      }
+    }
+  } catch {
+    // Non-critical — rotation failure should never interrupt the agent
+  }
 }

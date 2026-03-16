@@ -211,6 +211,8 @@ export function buildIdentityBlock() {
 
   if (soul) {
     sections.push(soul.trim());
+  } else {
+    sections.push('# Identity\nYou are an autonomous coding agent.');
   }
 
   if (protocol) {
@@ -235,6 +237,10 @@ export function buildIdentityBlock() {
     }
   }
 
+  if (sections.length <= 1) {
+    console.warn('[identity] Most identity files missing — using minimal identity.');
+  }
+
   return sections.join('\n\n---\n\n');
 }
 
@@ -251,12 +257,15 @@ export function buildRecoveryPrompt() {
 3. Your plan shows what's remaining.
 
 **ACTION REQUIRED:** Before your next tool call:
-- Review the plan status to orient yourself
-- Check what subtask you were working on
-- Continue from where you left off
+- Read the visible runtime blocker and missing-artifact list
+- Choose ONE concrete next tool call that advances the task
+- Prefer \`write_file\`, \`edit_file\`, \`run_command\`, or \`update_plan\` over more inspection
 
 You have NOT lost any files or progress — only the detailed step-by-step memory was compressed.
-The summary above captures all key information. Trust it and keep moving.`;
+The summary above is reference material only.
+Do NOT summarize the work history back to the user or narrate the context.
+Do NOT describe the runtime anchor in prose.
+Your very next response must be one valid JSON tool call that advances the current task.`;
 }
 
 /**

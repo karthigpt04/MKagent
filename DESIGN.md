@@ -1,7 +1,7 @@
 # Advanced Agent Loop v2.0 — Design Document
 
 > **Goal:** Build the longest-running, most stable autonomous agent loop possible.
-> Features: SOUL.md identity, persistent memory with pre-compaction flush, dynamic skill creation, parser/tool-failure recovery guidance, and crash-safe checkpoints.
+> Features: SOUL.md identity, persistent memory with pre-compaction flush, dynamic skill creation, focus chains.
 > No LangGraph. No framework. Just a pure execution loop with battle-tested state/memory/context management.
 
 ---
@@ -217,31 +217,30 @@ The agent manages its own plan via tool calls:
 
 **The agent updates plan.md itself** via `update_plan` tool. The loop reads it every step.
 
-### Layer 5: Anti-Drift & Error Recovery (Current Implementation)
+### Layer 5: Anti-Drift & Focus Management
 
-**Runtime guidance loop (implemented):**
-- `runtimeGuidance` is injected into context when the run starts drifting or failing.
-- Guidance is soft (advisory), not hard constraints, so the model still controls task strategy.
+**Adaptive focus reminders** (increase urgency with step count):
 
-**Parse-failure recovery (implemented):**
-- On parse failure, the loop stores a protocol-recovery envelope with:
-  - parse error reason,
-  - accepted JSON action format,
-  - response snippet.
-- Repeated parse failures trigger strict guidance to return a single valid action object.
+| Step Range | Reminder Level |
+|-----------|---------------|
+| 1-20 | None (agent is fresh) |
+| 21-50 | Light: "You're on step X. Current task: ..." |
+| 51-100 | Medium: "FOCUS CHECK: You've been working for X steps. Status: ..." + show plan |
+| 101+ | Urgent: "DRIFT WARNING: X steps without completing current subtask. Take action NOW or mark blocked." |
 
-**Tool-failure recovery (implemented):**
-- Tool errors append a `[Tool Guidance]` block with:
-  - `Retryable: yes/no`
-  - concrete corrective hint.
-- Deterministic non-retry hints are provided for common cases (unknown tool, wrong file path type, unchanged failing command patterns).
+**Scope decay detection:**
+- Track what percentage of recent tool calls relate to the current subtask
+- If <50% of last 5 actions are on-task → inject scope warning
+- If agent reads files unrelated to current subtask → flag immediately
 
-**Stall detection (implemented):**
-- Detects repeated same-action/same-result tails and injects strategy-switch guidance.
+**Error loop breaker:**
+- Track consecutive failures per tool type
+- After 3 same-tool failures → force strategy change message
+- After 5 total consecutive failures → pause and require re-planning
 
-**Completion verification (implemented):**
-- `finish` actions are verified by a second LLM pass using evidence from working memory.
-- Failed verification pushes corrective feedback and the loop continues.
+**Completion verification (double-check):**
+- When agent says "finish" → LLM second opinion check: "Given the task and what was done, is this actually complete?"
+- Prevents premature termination from hallucinated success
 
 ### Layer 6: Crash Recovery & Resume
 
@@ -276,39 +275,41 @@ The agent manages its own plan via tool calls:
 
 ---
 
-## Current Implementation Map (Mar 2026)
+## Implementation Plan
 
-### Runtime modules (implemented)
-- `src/loop.js` — main step loop, parse/tool recovery, verification, checkpoint save
-- `src/context.js` — 5-layer context assembly + runtime guidance injection
-- `src/tools.js` — tool execution + model-facing retry guidance envelopes
-- `src/skills.js` — dynamic skill creation/loading/execution (VM sandbox)
-- `src/compaction.js` — context compaction + pre-compaction memory flush
-- `src/memory.js` — working memory window
-- `src/memory-store.js` — persistent memory logs/search helpers
-- `src/state.js` — markdown/json state IO (`task`, `plan`, `progress`, `checkpoint`)
-- `src/identity.js` — bootstrap/identity file management (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`)
-- `src/plan.js` — plan state helpers
-- `src/llm.js` — model API calls
-- `src/cli.js` — command-line entrypoint
+### Phase 1: Core Loop + File State
+- `loop.js` — The execution engine
+- `context.js` — Context assembly from files
+- `state.js` — File-based state read/write  
+- `tools.js` — Tool definitions + execution
 
-### Reliability/operations scripts (implemented)
-- `run-evolution-suite.sh` — 6-run evolution suite with logs + assessments
-- `run-evolution-suite-advanced-clean.sh` — clean-start suite wrapper (default clean workspace)
-- `run-longest-spec-stress.sh` — single large-prompt long-horizon stress test
+### Phase 2: Memory & Compaction
+- `memory.js` — Working memory window management
+- `compaction.js` — LLM summarization of old context
+- `tracking.js` — File/command/error tracking in JSON
 
-### Current validated status
-- Baseline before hardening: `5/6` suite success (one unstable skill-focused run)
-- Revised current run: `6/6` suite success
-- Parse-error cascades in revised run: `0`
-- Verification failures in revised run: `0`
+### Phase 3: Plan Management
+- `plan.js` — Plan parsing, status tracking, transition rules
+- `update_plan` tool — Agent writes to plan.md
+- Focus/anti-drift injection logic
+
+### Phase 4: Resume & Recovery
+- `checkpoint.js` — Snapshot + restore
+- `resume.js` — Reconstruct state from files
+- Crash-safe write ordering
+
+### Phase 5: Hardening & Testing
+- Error loop breaking
+- Completion verification
+- Long-run stress tests (100+ step tasks)
+- Context window budget tracking
 
 ---
 
 ## Open Questions
 
-1. **Compaction quality at long horizon:** What is the retention quality at very high step counts (200+), and where do summaries become too lossy?
-2. **Memory retrieval depth:** Should we add a richer Pi/OpenClaw-style semantic retrieval layer beyond markdown/grep search?
-3. **Execution efficiency:** Reliability is improved, but average steps/time can still be high on simple tasks; what heuristics best reduce wasted steps?
-4. **Stress-suite standardization:** Which long-run benchmark prompts should become canonical for regression testing across model versions?
-5. **Multi-task continuity:** Should we support explicit project-level memory transfer across different workspaces in addition to per-workspace persistence?
+1. **Compaction quality:** LLM summarization is lossy. How much do we lose at step 200? Need empirical testing.
+2. **File state vs message state:** Should the LLM ever see raw conversation messages, or always assembled context?
+3. **Plan granularity:** How deep should the plan tree go? One level of subtasks, or arbitrary depth?
+4. **Memory search:** Do we need vector search (like OpenDevin's ChromaDB) or is structured markdown + grep enough?
+5. **Multi-file coordination:** When modifying many files, how does the agent track which are in a consistent state?
