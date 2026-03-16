@@ -1,0 +1,26 @@
+# Agent runtime artifacts (generated per run)
+.agent/
+result/
+playground_app/
+test-workspace/
+test-results/
+
+# Progress and change logs from runs
+progress.md
+progress.md:Zone.Identifier
+
+# Run logs
+*.log
+snake-run*.log
+
+# Python artifacts
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
+*.Zone.Identifier

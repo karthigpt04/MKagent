@@ -115,7 +115,145 @@ npm install
 
 ### 3. How to Run (Usage)
 
+<<<<<<< Updated upstream
 Before running, ensure your environment is set up with an LLM provider by exporting `AGENT_BASE_URL` and `AGENT_MODEL`, or by relying on your chosen default configured in `src/config.js`.
+=======
+---
+
+## How It Works
+
+Each step, the agent:
+
+1. Builds a structured prompt from files (not conversation history)
+2. Calls the LLM, which returns one JSON action: `{"thought":"...", "tool":"read_file", "args":{"path":"x.js"}}`
+3. Executes the tool and records the result
+4. Checkpoints state to disk (crash-safe)
+5. Repeats until `finish` or budget exhausted
+
+The LLM never holds state between calls. Context is rebuilt from `.agent/*.md` files every step. Whether you're on step 5 or step 500, the prompt is the same size — only the compacted summary grows denser.
+
+---
+
+## Architecture
+
+```
+src/
+  cli.js            Entry point, auto-detect, bootstrap
+  loop.js           Main execution loop + JSON parser + anti-stall guards
+  context.js        5-layer context assembly (identity, knowledge, state, session, guidance)
+  config.js         Centralized config with model profiles and env var overrides
+  llm.js            LLM API calls with retry and exponential backoff
+  stages.js         6-phase execution lifecycle (intake → finalization)
+  memory.js         Working memory (sliding window of recent steps)
+  compaction.js     LLM-assisted summarization of old memory
+  memory-store.js   Persistent memory logs (daily rotation)
+  state.js          File I/O for checkpoint, progress, task state
+  identity.js       Bootstrap SOUL.md, AGENTS.md, USER.md, MEMORY.md
+  plan.js           Plan parsing and subtask tracking
+  skills.js         Dynamic skill system (agent creates its own tools)
+  tools/
+    filesystem/     read_file, write_file, edit_file, list_dir, search_files, glob, patch
+    execution/      run_command, webfetch, websearch, lsp
+    planning/       update_plan, add_learning, think, finish, todowrite, todoread
+    memory/         save_memory, search_memory, update_memory
+    identity/       update_identity
+    skills/         create_skill
+    utils/          truncation, contract validation, guidance helpers
+  routing/
+    toolRegistry.js Tool definitions, categories, alias resolution
+    router.js       Keyword + rule scoring (no LLM, pure logic)
+    toolManager.js  Tool exposure (max 4 per step), freeze mode
+    loopController.js Testable loop with injectable LLM
+```
+
+### Key Systems
+
+**5-Layer Context Assembly** — The prompt is built from files, not history:
+
+| Layer | Source | Purpose |
+|-------|--------|---------|
+| Identity | `SOUL.md`, `AGENTS.md` | Who the agent is, operating rules |
+| Knowledge | Task file, `MEMORY.md`, learnings | What it knows |
+| State | `plan.md`, `context-summary.md`, focus chain | Where it is |
+| Session | Working memory (last N steps) | What just happened |
+| Guidance | Runtime hints, error feedback, stage gates | What to do next |
+
+**Stage-Based Execution** — 6-phase lifecycle with tool gates:
+
+
+```
+intake → discovery → planning → execution → verification → finalization
+```
+
+Each stage controls which tools are available and what conditions must be met to advance. The system parses required files from the task description and tracks their creation.
+
+**Multi-Pass JSON Parser** — Handles messy model output:
+
+1. Direct `JSON.parse`
+2. Conservative repair (close missing `}` / `]`)
+3. Extract JSON from prose/mixed text
+4. Unwrap markdown fences
+5. Parse XML tool calls (MiniMax models)
+6. Classify failure type for targeted recovery feedback
+
+**Crash Recovery** — `checkpoint.json` is written after every step. Resume with `--resume` to continue from the exact point of interruption — no re-planning, no lost work.
+
+---
+
+## Configuration
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OPENAI_BASE_URL` | `http://172.30.140.63:9080/v1` | LLM API endpoint |
+| `OPENAI_MODEL` | `gpt-oss-120b` | Model ID |
+| `AGENT_API_KEY` | — | API key (also accepts `OPENAI_API_KEY`) |
+| `AGENT_CONTEXT_WINDOW` | auto-detected | Override context window (tokens) |
+| `AGENT_MAX_OUTPUT` | auto-scaled | Max output tokens per step |
+| `AGENT_MAX_STEPS` | `0` (unlimited) | Hard step limit |
+| `AGENT_TEMPERATURE` | profile-based | Model temperature |
+| `AGENT_MEMORY_WINDOW` | auto-scaled | Steps kept in working memory |
+| `AGENT_COMPACT_THRESHOLD` | auto-scaled | Char threshold for compaction |
+| `AGENT_COMPACT_INTERVAL` | auto-scaled | Steps between compaction checks |
+| `AGENT_MAX_ERRORS` | `8` | Consecutive errors before termination |
+| `AGENT_ENABLE_STAGES` | `true` | Enable/disable stage system |
+
+### Model Profiles
+
+Profiles are auto-matched from the model ID. Override with `AGENT_PROFILE`:
+
+| Profile | Context | Max Output | Temp | Best For |
+|---------|---------|------------|------|----------|
+| `gpt-oss-120b` | 32k | 6144 | 0.15 | Multi-file projects, complex reasoning |
+| `minimax-m2.1-reap` | 16k | 2949 | 0.20 | Reasoning tasks, limited context |
+| `qwen2.5-coder-32b` | 32k | 4096 | 0.10 | Pure coding tasks |
+| `qwen3-30b` | 32k | 4096 | 0.20 | Fast inference (MoE) |
+| `claude` | 200k | 8192 | 0.10 | Best overall (API) |
+| `gpt-4o` | 128k | 4096 | 0.10 | General purpose (API) |
+
+### Auto-Scaling
+
+At startup, `cli.js` queries `/v1/models` to read the model's `max_model_len`, then scales:
+
+- `contextWindow` = detected value
+- `maxOutputTokens` = proportional (capped at 8192)
+- `workingMemoryWindow` = proportional (7–50 steps)
+- `compactionThresholdChars` = proportional
+- `compactionIntervalSteps` = proportional (7–30)
+
+All auto-scaled values can be overridden by their env vars.
+
+---
+
+## Using as a Plugin / Integrating into Your Own Agent
+
+This system is designed to be modular. Here's how to adapt it:
+
+### Swap the LLM Backend
+
+Edit `src/config.js` or set environment variables:
+>>>>>>> Stashed changes
 
 **Run a Standard Task:**
 Provide a task directly in quotes.
@@ -153,6 +291,7 @@ npm test
 
 ## ⚙️ Environment Configuration
 
+<<<<<<< Updated upstream
 Set these variables in your terminal to easily swap out models or change parameters:
 
 | Variable | Description | Default |
@@ -161,6 +300,20 @@ Set these variables in your terminal to easily swap out models or change paramet
 | `AGENT_MODEL` | The specific model to use (e.g., `gpt-4o`) | *In `src/config.js`* |
 | `AGENT_MAX_STEPS` | Max operations before forcing a halt | `100` |
 | `AGENT_CONTEXT_WINDOW` | Threshold to trigger context compaction | `20000` (chars) |
+=======
+| File | Description |
+|------|-------------|
+| [WORKFLOW.md](WORKFLOW.md) | Step-by-step walkthrough of the entire loop |
+| [DESIGN.md](DESIGN.md) | Architecture blueprint, research findings, design decisions |
+| [PROJECT_CHARTER.md](PROJECT_CHARTER.md) | Project objectives, scope, milestones |
+| [RESEARCH_REPORT.md](RESEARCH_REPORT.md) | OpenClaw/OpenDevin/Cline comparative research |
+| [AGENTS.md](AGENTS.md) | Operating protocol (used by the agent at runtime) |
+| [SOUL.md](SOUL.md) | Agent identity definition |
+| [docs/architecture/](docs/architecture/) | Stage-based execution and architecture docs |
+| [docs/parser-hardening-review.md](docs/parser-hardening-review.md) | Parser test suite analysis |
+| [docs/parser-test-cases.md](docs/parser-test-cases.md) | Parser test case reference |
+| [docs/presentation.md](docs/presentation.md) | Plain-English project overview |
+>>>>>>> Stashed changes
 
 ---
 
