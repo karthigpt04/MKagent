@@ -1,0 +1,29 @@
+{
+  "reads": {},
+  "writes": {
+    "tests/parseAction.test.js": {
+      "lastWrite": 1773624548805,
+      "count": 1,
+      "lastWriteStep": 2,
+      "lastWriteHash": "60155b30a67099aa77ba7107235db81d30ac3818",
+      "lastWriteWasOverwrite": false
+    }
+  },
+  "freshness": {
+    "tests/parseAction.test.js": {
+      "path": "tests/parseAction.test.js",
+      "lastReadStep": 0,
+      "lastWriteStep": 2,
+      "lastReadHash": "",
+      "lastWriteHash": "60155b30a67099aa77ba7107235db81d30ac3818",
+      "lastKnownHash": "60155b30a67099aa77ba7107235db81d30ac3818",
+      "lastErrorStep": 0,
+      "requiresRereadBeforeEdit": false,
+      "staleSummaryClaims": false,
+      "lastReadStartLine": 0,
+      "lastReadEndLine": 0,
+      "lastWriteWasOverwrite": false,
+      "staleReason": ""
+    }
+  }
+}

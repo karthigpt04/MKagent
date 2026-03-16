@@ -1,0 +1,14 @@
+{
+  "name": "task_tracker_cli",
+  "version": "1.0.0",
+  "description": "A CLI task tracker with persistent storage, categories, priorities, filtering, and search",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "author": "",
+  "license": "MIT",
+  "dependencies": {}
+}
