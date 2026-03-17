@@ -1,3 +1,22 @@
+import path from 'node:path';
+import { getWorkspace } from '../../state.js';
+
+// ── Path Safety ──────────────────────────────────────────────────
+
+/**
+ * Resolve a relative path against the workspace and verify it stays inside.
+ * Returns { abs, error } — if error is set, the path is outside the workspace.
+ */
+export function safePath(relPath) {
+  const workspace = getWorkspace();
+  const abs = path.resolve(workspace, relPath);
+  // Must be the workspace itself or a descendant
+  if (abs !== workspace && !abs.startsWith(workspace + path.sep)) {
+    return { abs, error: `Security: path "${relPath}" resolves outside workspace boundary.` };
+  }
+  return { abs, error: null };
+}
+
 function getRequiredArgs(definition) {
   return definition?.function?.parameters?.required || [];
 }
@@ -53,6 +72,8 @@ export function validateToolArgs(definition, args, toolName = '') {
     if (typeof v === 'string' && v.trim() === '') {
       // `think` may intentionally record an empty note in some flows/tests.
       if (toolName === 'think' && key === 'content') return false;
+      // `write_file` content can legitimately be empty (e.g. __init__.py)
+      if (toolName === 'write_file' && key === 'content') return false;
       return true;
     }
     return false;
@@ -76,6 +97,13 @@ export function isToolFailureResult(toolName, text) {
   if (lower.includes('fetch error:')) return true;
   if (lower.includes('patch error:')) return true;
   if (lower.includes('patch_error_')) return true;
+  if (lower.startsWith('security:')) return true;
+
+  // run_command with non-zero exit code is a failure
+  if (toolName === 'run_command') {
+    const exitMatch = text.match(/^Exit code (\d+):/);
+    if (exitMatch && exitMatch[1] !== '0') return true;
+  }
 
   if (toolName === 'edit_file') {
     if (lower.includes('string not found in')) return true;

@@ -290,8 +290,8 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       compactionCount,
     });
 
-    // Clear the post-compaction flag after one use
-    if (postCompaction) postCompaction = false;
+    // Clear post-compaction flag immediately after building messages (consumed)
+    postCompaction = false;
 
     const contextChars = countMessageChars(messages);
     log(`Step ${step}: context=${contextChars} chars, memory=${memory.entries.length} entries, compactions=${compactionCount}`);
@@ -322,6 +322,36 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
           { stage: stageState?.currentStage || '', step }
         );
         break forceInject;
+      }
+
+      // Repeat-guard stall breaker: when the same action has been blocked 4+ consecutive
+      // times (read/edit on the same file), the model is ignoring guidance. Force a
+      // write_file rewrite instead of letting it try the same read_file again.
+      if (consecutiveErrors >= 4 && lastErrorTool) {
+        const recentBlocked = memory.getRecent(6)
+          .filter(e => e.error && (String(e.result || '').includes('RETRY_BLOCKED') || String(e.result || '').includes('EDIT_CHURN')));
+        if (recentBlocked.length >= 3) {
+          // Find the target file from blocked entries
+          const targetFile = recentBlocked.map(e => e.args?.path).filter(Boolean)[0] || '';
+          const isTestFile = targetFile.includes('_smoke_test') || targetFile.includes('_test') || targetFile.includes('test_');
+          const injectedThought = isTestFile
+            ? `I have been blocked ${recentBlocked.length} times on \`${targetFile}\`. The test file is probably correct. The bug is in my SOURCE CODE. I must run the test with run_command to see the error traceback, then fix the SOURCE module that is failing — NOT rewrite the test file.`
+            : `I have been blocked ${recentBlocked.length} times trying to read/edit \`${targetFile}\`. My edit_file calls keep failing because I cannot match the exact whitespace. I MUST use write_file to completely rewrite this file instead of trying edit_file again. If the file has a syntax error, I should write the entire corrected file content.`;
+          action = { thought: injectedThought, tool: 'think', args: { thought: injectedThought } };
+          log(`Step ${step}: [FORCED-THINK] breaking repeat-guard stall (${recentBlocked.length} blocks on ${targetFile})`);
+          appendProgress(`\n## Step ${step} — FORCED-THINK (repeat guard stall on ${targetFile})\n${injectedThought}\n`);
+          consecutiveErrors = Math.max(0, consecutiveErrors - 2);
+          runtimeGuidance = isTestFile
+            ? `STALL RECOVERY: You are stuck on \`${targetFile}\`. Do NOT rewrite it. The bug is in your source code. Run the test to see the error, then fix the broken source module.`
+            : `STALL RECOVERY: You have been stuck reading/editing \`${targetFile}\` for multiple steps. Your edit_file calls fail because the oldString does not match. You MUST use write_file to rewrite the entire file with corrected content. Do NOT use edit_file or read_file on this file again — write the complete fixed file now.`;
+          trackRecoveryEvent(
+            'forced_think_injection',
+            'repeat_guard_stall',
+            `Broke repeat-guard stall on ${targetFile}. Forcing write_file rewrite.`,
+            { stage: stageState?.currentStage || '', step, target: targetFile }
+          );
+          break forceInject;
+        }
       }
 
       // ── Normal path: call LLM ─────────────────────────────
@@ -671,6 +701,42 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       const summary = toolResult.replace('__FINISH__:', '');
       log(`Agent signaled finish: ${summary.slice(0, 100)}`);
 
+      // ── Hard smoke test gate ──────────────────────────────────
+      // For application tasks, require evidence that a smoke test was actually run.
+      // This prevents the model from bypassing the LLM-based verification by finishing
+      // repeatedly until the force-accept threshold kicks in.
+      // Require SMOKE OK in the result — just running the smoke test isn't enough,
+      // it must actually pass. Check both current memory and compacted context.
+      const smokeTestEvidence = memory.entries.some(e =>
+        e.action === 'run_command' && !e.error &&
+        String(e.result || '').includes('SMOKE OK')
+      );
+      if (!smokeTestEvidence) {
+        // Check if a smoke test file already exists but is failing
+        const smokeTestRan = memory.entries.some(e =>
+          e.action === 'run_command' &&
+          String(e.args?.command || '').includes('_smoke_test')
+        );
+        const smokeMsg = smokeTestRan
+          ? 'Finish BLOCKED: Your smoke test ran but did NOT print "SMOKE OK". This means your SOURCE CODE has bugs. Do NOT rewrite _smoke_test.py — instead read the error traceback, identify which source module is broken, and fix THAT file. Then re-run _smoke_test.py.'
+          : 'Finish BLOCKED: No runtime smoke test detected. You MUST write a _smoke_test.py (or _smoke_test.js) file in the workspace root, run it with run_command, and get "SMOKE OK" output BEFORE calling finish. The smoke test must import key modules using package imports, instantiate classes, call methods, and print "SMOKE OK" at the end. Do NOT use curses, input(), or any interactive features.';
+        log(`Smoke test gate: BLOCKED (attempt ${verificationFailures + 1})`);
+        runtimeGuidance = smokeMsg;
+        memory.push({
+          step,
+          subStep: 'smoke_test_gate',
+          action: 'verification_failed',
+          args: {},
+          result: smokeMsg,
+          error: true,
+          timestamp: Date.now(),
+        });
+        verificationFailures++;
+        consecutiveErrors++;
+        saveState();
+        continue;
+      }
+
       // Verification step (pass memory for evidence-based verification)
       const verified = await verifyCompletion(summary, memory, verificationFailures);
       if (verified) {
@@ -691,17 +757,20 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
           'Repair missing evidence, update artifacts, and only then call finish again.',
           { stage: stageState?.currentStage || '', step }
         );
+        const escalation = verificationFailures >= 2
+          ? `CRITICAL (attempt ${verificationFailures + 1}): Your finish was rejected AGAIN. You MUST: 1) Write _smoke_test.py that imports key classes using package imports, 2) Run it with run_command, 3) Fix any errors until it prints "SMOKE OK", 4) ONLY THEN call finish.`
+          : 'Your completion was not verified. Before calling finish again: 1) Write and run a _smoke_test.py, 2) Update the plan to mark completed subtasks with [x], 3) Verify your work actually produced the expected output, 4) Include specific evidence in your finish summary.';
         memory.push({
           step,
           subStep: 'verification_failed',
           action: 'verification_failed',
           args: {},
-          result: 'Your completion was not verified. Before calling finish again: 1) Update the plan to mark completed subtasks with [x], 2) Verify your work actually produced the expected output, 3) Include specific evidence in your finish summary.',
+          result: escalation,
           error: true,
           timestamp: Date.now(),
         });
         verificationFailures++;
-        consecutiveErrors = 1;
+        consecutiveErrors++;
         // Don't break — continue the loop
       }
     }
@@ -1354,6 +1423,46 @@ function detectLoopGuard(memory, parseErrorStreak, stageState = null) {
   const finalizationChurn = detectFinalizationReadChurn(memory, stageState);
   if (finalizationChurn) return finalizationChurn;
 
+  // File-level write churn: same file written/edited many times even with different content
+  const fileChurn = detectFileWriteChurn(memory);
+  if (fileChurn) return fileChurn;
+
+  return '';
+}
+
+/**
+ * Detect when a single file is being rewritten or re-edited repeatedly.
+ * Catches cases where the model keeps rewriting the same file with slightly
+ * different content (e.g. exceptions.py written 4 times in 12 steps).
+ */
+function detectFileWriteChurn(memory) {
+  const recent = memory.getRecent(16)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+
+  // Count writes/edits per file path
+  const fileCounts = {};
+  for (const e of recent) {
+    if (e.action !== 'write_file' && e.action !== 'edit_file') continue;
+    const path = String(e.args?.path || '');
+    if (!path || path.startsWith('.agent/')) continue;
+    fileCounts[path] = (fileCounts[path] || 0) + 1;
+  }
+
+  // Find the worst offender
+  let worstFile = '';
+  let worstCount = 0;
+  for (const [path, count] of Object.entries(fileCounts)) {
+    if (count > worstCount) { worstFile = path; worstCount = count; }
+  }
+
+  if (worstCount >= 3) {
+    const isTestFile = worstFile.includes('_smoke_test') || worstFile.includes('_test') || worstFile.includes('test_');
+    if (isTestFile) {
+      return `Write churn detected: \`${worstFile}\` has been written/edited ${worstCount} times. The test file is probably correct — the bug is in your SOURCE CODE. Run the test, read the error traceback carefully, then fix the SOURCE module that is failing (not the test file). Do NOT rewrite \`${worstFile}\` again.`;
+    }
+    return `Write churn detected: \`${worstFile}\` has been written/edited ${worstCount} times in recent steps. STOP rewriting files you already created. Move on to the NEXT unfinished file in your plan. If you are stuck on this file, run a verification command first to see the actual error, then make ONE targeted fix.`;
+  }
+
   return '';
 }
 
@@ -1391,10 +1500,11 @@ function isSearchNoMatchResult(result) {
 
 function isBaselineEnvCommand(command) {
   const cmd = String(command || '').toLowerCase();
-  return cmd.includes('node -v')
-    && cmd.includes('npm -v')
-    && cmd.includes('pwd')
-    && cmd.includes('git rev-parse --short head');
+  // Use OR logic: any combination of baseline env probes counts.
+  // The old AND logic required ALL four, missing partial combos.
+  const markers = ['node -v', 'npm -v', 'pwd', 'git rev-parse --short head'];
+  const matchCount = markers.filter(m => cmd.includes(m)).length;
+  return matchCount >= 2; // At least 2 baseline probes → likely an env reset
 }
 
 function countRecentIdenticalFailedRetries(memory) {
@@ -1442,6 +1552,18 @@ export function buildRepeatedObservationRetryBlock(memory, action) {
   const recent = memory.getRecent(12)
     .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
   if (recent.length < 2) return '';
+
+  // Same-file read churn: count reads of the same file path regardless of startLine/endLine
+  if (action.tool === 'read_file' && action.args?.path) {
+    const targetPath = String(action.args.path);
+    let sameFileReads = 0;
+    for (const e of recent) {
+      if (e.action === 'read_file' && String(e.args?.path || '') === targetPath) sameFileReads++;
+    }
+    if (sameFileReads >= 4) {
+      return `RETRY_BLOCKED: \`${targetPath}\` has been read ${sameFileReads} times in recent steps with varying line ranges. You already know this file's content. STOP reading it. Use write_file to rewrite the entire file with your fix, or use a different tool (run_command to test, edit_file with exact content, or move on to another file).`;
+    }
+  }
 
   const last = recent[recent.length - 1];
   if (actionSignature(last.action, last.args) !== actionSignature(action.tool, action.args)) return '';
@@ -1503,6 +1625,8 @@ function buildStageMisalignedActionBlock(action, stageState) {
 
   // Allow reads that target locked targets (the project being built)
   const lockedRoots = (stageState.lockedTargets || []).filter(Boolean);
+  // If no locked targets are known, we can't judge what's misaligned — allow all reads
+  if (lockedRoots.length === 0 && readOnly.has(action.tool)) return '';
   const insideLockedRoot = lockedRoots.some((root) => {
     // Extract directory prefix: "snake_game/main.py" → "snake_game/"
     const dir = root.includes('/') ? root.split('/')[0] + '/' : root;
@@ -1578,7 +1702,41 @@ export function buildRepeatedActionBlock(memory, action, stageState = null) {
     || buildPlanProgressRereadBlock(memory, action, stageState)
     || buildRepeatedFailureRetryBlock(memory, action)
     || buildRepeatedObservationRetryBlock(memory, action)
+    || buildFileEditChurnBlock(memory, action)
     || buildFinalizationReadChurnBlock(memory, action, stageState);
+}
+
+/**
+ * Detect file-level edit churn: the same file has been edited/read many times
+ * without the overall task progressing (e.g. flip-flopping imports).
+ * Triggers when a single file appears in 5+ of the last 12 edit_file/read_file
+ * actions targeting the same path.
+ */
+function buildFileEditChurnBlock(memory, action) {
+  if (!['edit_file', 'read_file', 'write_file'].includes(action.tool)) return '';
+  const target = String(action.args?.path || '');
+  if (!target || target.startsWith('.agent/')) return '';
+
+  const recent = memory.getRecent(20)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+
+  // Count how many times this file was touched (edit/read/write) in recent history
+  let touchCount = 0;
+  let editCount = 0;
+  for (const e of recent) {
+    const path = String(e.args?.path || '');
+    if (path === target) {
+      touchCount++;
+      if (e.action === 'edit_file' || e.action === 'write_file') editCount++;
+    }
+  }
+
+  // File edited 4+ times AND touched 6+ times total = churn
+  if (editCount >= 4 && touchCount >= 6) {
+    return `EDIT_CHURN_BLOCKED: file \`${target}\` has been edited ${editCount} times and touched ${touchCount} times in recent steps without resolving the issue. You are likely flip-flopping on the same change. STOP editing this file repeatedly. Instead: (1) run the failing verification command to see the EXACT current error, (2) read the file ONCE to see its current state, (3) decide on ONE correct fix and apply it, (4) if the error is in how the verification command runs (e.g. import style mismatch), fix the verification approach instead of the code.`;
+  }
+
+  return '';
 }
 
 function buildStaleFileEditBlock(action) {
@@ -1708,7 +1866,7 @@ export function buildCompletionGuardRecoveryGuidance(guardMessage) {
 
 async function verifyCompletion(summary, memory, priorFailures = 0) {
   const MAX_RETRIES = 2;
-  const MAX_TOTAL_FAILURES = parseInt(process.env.AGENT_VERIFY_MAX_FAILURES || '3', 10);
+  const MAX_TOTAL_FAILURES = parseInt(process.env.AGENT_VERIFY_MAX_FAILURES || '6', 10);
   let lastErr;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getWorkspace } from '../../state.js';
+import { safePath } from '../utils/contract.js';
 
 export const definition = {
   type: 'function',
@@ -18,7 +19,8 @@ export const definition = {
 };
 
 export function handler({ path: relPath }) {
-  const abs = path.resolve(getWorkspace(), relPath || '.');
+  const { abs, error } = safePath(relPath || '.');
+  if (error) return error;
   if (!fs.existsSync(abs)) return `Directory not found: ${relPath || '.'}`;
 
   const entries = fs.readdirSync(abs, { withFileTypes: true });

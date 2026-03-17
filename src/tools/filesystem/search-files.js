@@ -2,6 +2,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { getWorkspace } from '../../state.js';
 import { searchInDirectory } from '../utils/native-search.js';
+import { safePath } from '../utils/contract.js';
 
 export const definition = {
   type: 'function',
@@ -24,7 +25,9 @@ export function handler({ pattern, path: relPath, filePattern }) {
   const searchPattern = String(pattern || '');
   const scopedPath = relPath || '.';
   let includeGlob = filePattern || '*';
-  let dir = path.resolve(getWorkspace(), scopedPath);
+  const safeCheck = safePath(scopedPath);
+  if (safeCheck.error) return safeCheck.error;
+  let dir = safeCheck.abs;
 
   try {
     const stat = fs.statSync(dir);

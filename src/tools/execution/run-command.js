@@ -53,7 +53,7 @@ function wasRecentlySuccessful(command, lookback = 20) {
 
 const ALLOWED_PREFIXES = [
   'npm ', 'node ', 'npx ', 'python', 'python3', 'git ',
-  'cat ', 'ls ', 'find ', 'grep ', 'echo ', 'printf ', 'mkdir ', 'cp ', 'mv ', 'rm ', 'bash ', 'pwd', 'sed ', 'head ',
+  'cd ', 'cat ', 'ls ', 'find ', 'grep ', 'echo ', 'printf ', 'mkdir ', 'cp ', 'mv ', 'rm ', 'bash ', 'pwd', 'sed ', 'head ', 'touch ',
 ];
 
 function normalizeSegment(segment) {
@@ -138,7 +138,21 @@ function splitCommandSegments(command) {
   return segments.filter(Boolean);
 }
 
+// Block dangerous shell metacharacters that bypass prefix validation
+const DANGEROUS_PATTERNS = [
+  /`[^`]+`/,        // backtick command substitution
+  /\$\(/,           // $() command substitution
+  /[<>]\(/,         // process substitution <() >()
+];
+
+function hasDangerousShellSyntax(command) {
+  // Check the raw command outside of single-quoted strings (where metacharacters are literal)
+  const withoutSingleQuoted = command.replace(/'[^']*'/g, '');
+  return DANGEROUS_PATTERNS.some(p => p.test(withoutSingleQuoted));
+}
+
 function isAllowedCommand(command) {
+  if (hasDangerousShellSyntax(command)) return false;
   const segments = splitCommandSegments(command);
   if (segments.length === 0) return false;
   return segments.every((segment) => {

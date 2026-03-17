@@ -1,12 +1,7 @@
-"""Configuration constants for the Snake game."""
-
-# Board dimensions
+# Game constants
 BOARD_WIDTH = 40
 BOARD_HEIGHT = 20
-
-# Game settings
-INITIAL_SNAKE_LENGTH = 3
-INITIAL_SPEED = 10  # ticks per second
+INITIAL_SPEED = 100  # milliseconds between updates
 
 # Direction vectors as (dy, dx) tuples
 UP = (-1, 0)
@@ -19,4 +14,3 @@ COLOR_BORDER = 1
 COLOR_SNAKE = 2
 COLOR_FOOD = 3
 COLOR_TEXT = 4
-COLOR_SCORE = 5

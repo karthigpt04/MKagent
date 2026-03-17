@@ -37,10 +37,12 @@ export class WorkingMemory {
         ? v.slice(0, MAX_ARG_CHARS) + `…[${v.length} chars total]`
         : v;
     }
+    // Compare using the stored (already-truncated) args of the last entry
+    // so both sides have the same truncation applied
     const duplicate = Boolean(
       last
       && last.action === entry.action
-      && JSON.stringify(last.args || {}) === JSON.stringify(args || {})
+      && JSON.stringify(last.args || {}) === JSON.stringify(args)
     );
     this.entries.push({ ...entry, args, _duplicate: duplicate });
   }

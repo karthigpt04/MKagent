@@ -19,6 +19,7 @@ import { route, explainRoute } from './router.js';
 import { getExposedTools, previewExposure } from './toolManager.js';
 import { executeRegistryTool, getToolCategory } from './toolRegistry.js';
 import { setWorkspace } from '../state.js';
+import { setLLMLogDir } from '../llm.js';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -164,7 +165,7 @@ export async function runLoop({
 }) {
   if (!task)      throw new Error('task is required');
   if (!llmClient) throw new Error('llmClient is required');
-  if (workspace)  setWorkspace(workspace);
+  if (workspace) { setWorkspace(workspace); setLLMLogDir(workspace); }
 
   const history = [];
   let frozenTool      = null;   // tool to freeze for current step (null = route freely)

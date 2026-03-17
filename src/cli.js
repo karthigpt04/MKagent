@@ -4,6 +4,7 @@
 
 import { runLoop } from './loop.js';
 import { setWorkspace, loadCheckpoint, readTask } from './state.js';
+import { setLLMLogDir } from './llm.js';
 import config from './config.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -191,6 +192,7 @@ async function main() {
 
   // Set workspace
   setWorkspace(workspace);
+  setLLMLogDir(workspace);
   console.error(`Workspace: ${workspace}`);
 
   // Determine task

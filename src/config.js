@@ -13,7 +13,7 @@ const MODEL_PROFILES = {
     temperature: 0.15,
     contextWindow: 32000,
     maxOutputTokens: 6144,
-    notes: 'Largest local model. Best reasoning + JSON discipline. Slower inference.',
+    notes: 'Largest local model. Clean code but slow (~10-20s/step). Gets stuck on subtle import issues. Shared server hits 429 rate limits. Use qwen3-coder for speed.',
   },
   'gpt-oss-20b': {
     provider: 'vllm',
@@ -27,7 +27,7 @@ const MODEL_PROFILES = {
     temperature: 0.2,
     contextWindow: 16384,
     maxOutputTokens: 2949,
-    notes: 'Good reasoning via REAP. 16k context limits large file writes. ~13% parse error rate.',
+    notes: 'Good reasoning via REAP but slow (~60s/step). Generates typos in code (glass/snike). Struggles with edit_file whitespace matching. Write churn on multi-file tasks. OK for simple bug fixes.',
   },
   'qwen2.5-coder-32b': {
     provider: 'vllm',
@@ -36,19 +36,29 @@ const MODEL_PROFILES = {
     maxOutputTokens: 4096,
     notes: 'Code-specialized. Strong JSON discipline. Best for pure coding tasks.',
   },
+  'qwen3-coder-30b': {
+    provider: 'vllm',
+    temperature: 0.1,
+    contextWindow: 16384,
+    maxOutputTokens: 2949,
+    noThinking: true,
+    notes: 'Best local model for agent loop. 1-3s/step, 0 truncations, clean JSON. MoE 30B/3B. Requires AGENT_NO_THINKING=1. Tested: 9-file project in 47s/20 steps, 11-file in 141s/34 steps.',
+  },
   'qwen3-30b': {
     provider: 'vllm',
     temperature: 0.2,
-    contextWindow: 32000,
-    maxOutputTokens: 4096,
-    notes: 'MoE architecture. Fast inference, efficient. Untested for long agent runs.',
+    contextWindow: 16384,
+    maxOutputTokens: 2949,
+    noThinking: true,
+    notes: 'MoE 30B/3B AWQ variant. Same arch as qwen3-coder. Needs AGENT_NO_THINKING=1 or thinking tokens consume output budget.',
   },
   'qwen3-8b': {
     provider: 'vllm',
     temperature: 0.2,
     contextWindow: 32000,
     maxOutputTokens: 2048,
-    notes: 'Smallest. Fast but limited reasoning. Not recommended for complex tasks.',
+    noThinking: true,
+    notes: 'Smallest Qwen3. Fast but limited reasoning. Needs AGENT_NO_THINKING=1.',
   },
   // API models
   'claude': {
@@ -81,7 +91,9 @@ function matchProfile(modelId) {
   }
   // Fuzzy match common patterns
   if (id.includes('minimax') && id.includes('reap')) return MODEL_PROFILES['minimax-m2.1-reap'];
-  if (id.includes('qwen') && id.includes('coder')) return MODEL_PROFILES['qwen2.5-coder-32b'];
+  if (id.includes('qwen3') && id.includes('coder')) return MODEL_PROFILES['qwen3-coder-30b'];
+  if (id.includes('qwen') && id.includes('coder') && id.includes('2.5')) return MODEL_PROFILES['qwen2.5-coder-32b'];
+  if (id.includes('qwen') && id.includes('coder')) return MODEL_PROFILES['qwen3-coder-30b'];
   if (id.includes('qwen3') && id.includes('30b')) return MODEL_PROFILES['qwen3-30b'];
   if (id.includes('qwen3') && id.includes('8b')) return MODEL_PROFILES['qwen3-8b'];
   if (id.includes('claude')) return MODEL_PROFILES['claude'];
@@ -98,10 +110,15 @@ const explicitProfile = process.env.AGENT_PROFILE ? MODEL_PROFILES[process.env.A
 const autoProfile = matchProfile(modelId);
 const profile = explicitProfile || autoProfile || {};
 
+// Auto-set AGENT_NO_THINKING for models that need it (Qwen3 thinking token issue)
+if (profile.noThinking && !process.env.AGENT_NO_THINKING) {
+  process.env.AGENT_NO_THINKING = '1';
+}
+
 const config = {
   // ── LLM Provider ──────────────────────────────────────────────
   provider: profile.provider || 'vllm',
-  baseURL: process.env.AGENT_BASE_URL || process.env.OPENAI_BASE_URL || 'http://172.30.140.63:9080/v1',
+  baseURL: process.env.AGENT_BASE_URL || process.env.OPENAI_BASE_URL || 'http://172.30.140.63:8000/v1',
   model: modelId,
   apiKey: process.env.AGENT_API_KEY ?? process.env.OPENAI_API_KEY ?? '',
   contextWindow: parseInt(process.env.AGENT_CONTEXT_WINDOW || String(profile.contextWindow || 32000), 10),

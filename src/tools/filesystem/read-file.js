@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import config from '../../config.js';
 import { getWorkspace, trackFileRead } from '../../state.js';
+import { safePath } from '../utils/contract.js';
 
 export const definition = {
   type: 'function',
@@ -21,7 +22,8 @@ export const definition = {
 };
 
 export function handler({ path: relPath, startLine, endLine }) {
-  const abs = path.resolve(getWorkspace(), relPath);
+  const { abs, error } = safePath(relPath);
+  if (error) return error;
   if (!fs.existsSync(abs)) return `File not found: ${relPath}`;
 
   const content = fs.readFileSync(abs, 'utf-8');

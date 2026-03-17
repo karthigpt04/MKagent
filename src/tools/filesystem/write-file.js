@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getWorkspace, trackFileWrite } from '../../state.js';
+import { safePath } from '../utils/contract.js';
 
 export const definition = {
   type: 'function',
@@ -26,7 +27,8 @@ export function handler(args) {
     return 'Error: content argument is required. Pass {"path": "...", "content": "..."}';
   }
   const str = String(content);
-  const abs = path.resolve(getWorkspace(), relPath);
+  const { abs, error } = safePath(relPath);
+  if (error) return error;
   const existedBefore = fs.existsSync(abs);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   fs.writeFileSync(abs, str, 'utf-8');

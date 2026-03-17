@@ -273,3 +273,6 @@ All values have sensible defaults, can be overridden via environment variables, 
 5. **Stage-gated execution** — 6-phase lifecycle prevents premature finishing and enforces verification before completion.
 
 6. **No framework** — no LangChain, no LlamaIndex, no graph. Just a while-loop, file I/O, and fetch. The simplest thing that works.
+
+
+

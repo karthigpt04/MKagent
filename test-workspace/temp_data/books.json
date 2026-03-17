@@ -1,0 +1,9 @@
+[
+  {
+    "isbn": "978-TEST",
+    "title": "Test Book",
+    "author": "Test Author",
+    "copies": 2,
+    "available": 2
+  }
+]

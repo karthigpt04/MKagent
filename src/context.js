@@ -59,6 +59,13 @@ function buildSystemPrompt(identityBlock, routedTools = null) {
     HARD RULE: You may NEVER call \`think\` twice in a row. After one \`think\` step, the very next step MUST be a concrete action (read_file, write_file, run_command, update_plan, finish, etc.). If you catch yourself wanting to think again, you are stalling — act instead.
 14. Finalization discipline: once you are verifying final artifacts, do not keep re-reading the same output files. After one or two checks, you must do one of these: (a) repair a specific artifact with \`write_file\` or \`edit_file\`, (b) run one concrete validation command, (c) update the plan with the exact blocker, or (d) call \`finish\` if contracts are already satisfied.
 15. Evidence discipline: never claim a command, test, package, framework, or artifact succeeded unless it is supported by actual file content or a successful command result in the current run. If the evidence is missing, gather it or report the uncertainty as WARN/FAIL.
+16. Runtime smoke test: after creating an application, ALWAYS write a file called \`_smoke_test.py\` (or \`_smoke_test.js\`) in the workspace root and run it. The smoke test must:
+    - Import modules using PACKAGE imports (e.g. \`from snake_game.snake import Snake\`), NOT relative imports from inside the package directory
+    - Instantiate key classes and call their main methods
+    - NOT use any interactive features (no GUI, no curses.wrapper, no input(), no blocking I/O)
+    - Print "SMOKE OK" at the end if everything passes
+    - Run from the workspace root: \`python3 _smoke_test.py\` (NOT \`cd package && python3 ...\`)
+    If the smoke test crashes, read the traceback, fix the bug with \`edit_file\`, and re-run until it prints "SMOKE OK". Never call \`finish\` until the smoke test passes.
 
 ## Available Tools
 ${JSON.stringify(toolDocs, null, 2)}
@@ -71,6 +78,20 @@ Exact names only — the model may not see all categories on every step:
 - **Memory**: \`save_memory\`, \`search_memory\`
 - **Web**: \`webfetch\`, \`websearch\`, \`lsp\`
 - **Skills**: \`create_skill\`
+
+## Tool Usage Examples (use EXACTLY these argument names)
+
+edit_file — replace exact text in a file:
+{"thought":"Fix the import","tool":"edit_file","args":{"path":"src/app.py","oldString":"from config import X","newString":"from .config import X"}}
+
+write_file — create or overwrite a file:
+{"thought":"Create config","tool":"write_file","args":{"path":"src/config.py","content":"WIDTH = 40\\nHEIGHT = 20"}}
+
+run_command — run a shell command (arg name is "command", NOT "cmd"):
+{"thought":"Test imports","tool":"run_command","args":{"command":"python3 -c \\"import mymod; print('ok')\\"" }}
+
+read_file — read a file:
+{"thought":"Check the file","tool":"read_file","args":{"path":"src/app.py"}}
 
 ## Response Format
 Output EXACTLY ONE raw JSON object. No prose before or after it. No markdown code fences.
@@ -145,9 +166,15 @@ function boundContextSummary(summary) {
   const tailChars = budget - headChars;
 
   if (summary.length <= budget) return summary;
-  const head = summary.slice(0, headChars);
-  const tail = summary.slice(-tailChars);
-  const skipped = summary.length - headChars - tailChars;
+  // Reserve space for the separator so the total output stays within budget
+  const separator = '\n\n... [NNNN chars truncated — see context-summary.md for full history] ...\n\n';
+  const separatorOverhead = separator.length + 10; // +10 for variable-length skipped count
+  const effectiveBudget = budget - separatorOverhead;
+  const headSlice = Math.floor(effectiveBudget * 0.45);
+  const tailSlice = effectiveBudget - headSlice;
+  const head = summary.slice(0, headSlice);
+  const tail = summary.slice(-tailSlice);
+  const skipped = summary.length - headSlice - tailSlice;
   return `${head}\n\n... [${skipped} chars truncated — see context-summary.md for full history] ...\n\n${tail}`;
 }
 
@@ -450,14 +477,21 @@ export function buildVerificationMessages(taskSummary, memory) {
     .slice(-10)
     .map(e => `${e.args?.command || ''} => ${(e.result || '').slice(0, 120)}`) : [];
 
+  // Check if a runtime smoke test was executed (must be _smoke_test file, not just any import check)
+  // Require SMOKE OK in the result — running the smoke test isn't enough, it must pass
+  const smokeTestRan = memory ? memory.entries.some(e =>
+    e.action === 'run_command' && !e.error &&
+    String(e.result || '').includes('SMOKE OK')
+  ) : false;
+
   return [
     {
       role: 'system',
-      content: 'You are a code reviewer verifying whether a task was completed correctly. Focus on the ACTUAL ACTIONS taken and their results — not just the plan status (the agent may have completed work without updating plan checkboxes). Respond with JSON: { "verified": true/false, "reason": "..." }',
+      content: 'You are a code reviewer verifying whether a task was completed correctly. Focus on the ACTUAL ACTIONS taken and their results — not just the plan status (the agent may have completed work without updating plan checkboxes). IMPORTANT: For application tasks, a runtime smoke test must have been run (a script that instantiates key classes and calls methods without user interaction). If no smoke test was run, verification MUST fail with reason explaining a smoke test is needed. Respond with JSON: { "verified": true/false, "reason": "..." }',
     },
     {
       role: 'user',
-      content: `## Original Task\n${task}\n\n## Plan Status\n${planStatus}\n\n## Recent Actions (evidence of work done)\n${recentActions}\n\n## Files Modified\n${filesModified.length ? filesModified.join('\n') : 'none'}\n\n## Successful Commands\n${commandsSucceeded.length ? commandsSucceeded.join('\n') : 'none'}\n\n## Agent's Completion Summary\n${taskSummary}\n\n---\nBased on the ACTUAL ACTIONS and their results, is this task complete? The plan checkboxes may be stale — focus on whether the work was actually done (files created, commands run successfully, tests passing, etc).`,
+      content: `## Original Task\n${task}\n\n## Plan Status\n${planStatus}\n\n## Recent Actions (evidence of work done)\n${recentActions}\n\n## Files Modified\n${filesModified.length ? filesModified.join('\n') : 'none'}\n\n## Successful Commands\n${commandsSucceeded.length ? commandsSucceeded.join('\n') : 'none'}\n\n## Runtime Smoke Test\n${smokeTestRan ? 'PASSED — A smoke test was executed successfully.' : 'NOT RUN — No runtime smoke test was detected. For application tasks, the agent must write and run a smoke test script that instantiates key classes and calls methods without user interaction.'}\n\n## Agent's Completion Summary\n${taskSummary}\n\n---\nBased on the ACTUAL ACTIONS and their results, is this task complete? The plan checkboxes may be stale — focus on whether the work was actually done (files created, commands run successfully, tests passing, etc). If this is an application task and no smoke test was run, verification should FAIL.`,
     },
   ];
 }

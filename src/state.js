@@ -170,7 +170,21 @@ export function writeTask(content)           { writeText(config.taskFile, conten
 export function writePlan(content)           { writeText(config.planFile, content); }
 export function writeProgress(content)       { writeText(config.progressFile, content); }
 export function writeContextSummary(content) { writeText(config.contextSummaryFile, content); }
-export function writeCheckpoint(data)        { writeJSON(config.checkpointFile, data); }
+export function writeCheckpoint(data) {
+  // Atomic write: write to temp file then rename to prevent partial-write corruption
+  const abs = path.join(workspaceRoot, config.checkpointFile);
+  const tmp = abs + '.tmp';
+  try {
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+    fs.renameSync(tmp, abs);
+  } catch (err) {
+    // Clean up temp file on failure
+    try { fs.unlinkSync(tmp); } catch {}
+    console.error(`[state] writeCheckpoint failed: ${err.message}`);
+    throw err;
+  }
+}
 export function writeFilesTouched(data)      { writeJSON(config.filesTouchedFile, data); }
 export function writeCommandsRun(data)       { writeJSON(config.commandsRunFile, data); }
 export function writeRecoveryEvents(data)    { writeJSON(config.recoveryEventsFile, data); }
@@ -200,9 +214,17 @@ export function appendProgress(entry) {
   }
 }
 
+const LEARNINGS_MAX_BYTES = 50_000; // 50KB — rotate beyond this
+
 export function appendLearning(note) {
   const abs = resolve(config.learningsFile);
   try {
+    // Rotate when file exceeds size limit (same pattern as appendProgress)
+    if (fs.existsSync(abs) && fs.statSync(abs).size > LEARNINGS_MAX_BYTES) {
+      const archiveName = config.learningsFile.replace('.md', `-${Date.now()}.md`);
+      fs.renameSync(abs, resolve(archiveName));
+      fs.writeFileSync(abs, '# Learnings\n\n', 'utf-8');
+    }
     fs.appendFileSync(abs, `- ${note}\n`, 'utf-8');
   } catch (err) {
     console.error(`[state] appendLearning failed: ${err.message}`);
@@ -307,7 +329,6 @@ export function trackFileRead(filePath, meta = {}) {
   freshness.requiresRereadBeforeEdit = false;
   freshness.staleReason = '';
   _filesTouchedDirty = true;
-  try { writeFilesTouched(tracked); _filesTouchedDirty = false; } catch {}
 }
 
 export function trackFileWrite(filePath, meta = {}) {
@@ -336,7 +357,6 @@ export function trackFileWrite(filePath, meta = {}) {
     ? 'File changed after the last trusted read. Re-read current on-disk contents before editing again.'
     : '';
   _filesTouchedDirty = true;
-  try { writeFilesTouched(tracked); _filesTouchedDirty = false; } catch {}
 }
 
 export function markFileRequiresReread(filePath, reason = '', meta = {}) {
@@ -347,7 +367,6 @@ export function markFileRequiresReread(filePath, reason = '', meta = {}) {
   freshness.staleSummaryClaims = true;
   freshness.staleReason = reason || freshness.staleReason || 'Re-read the file before editing again.';
   _filesTouchedDirty = true;
-  try { writeFilesTouched(tracked); _filesTouchedDirty = false; } catch {}
 }
 
 export function getFileFreshnessStatus(filePath) {

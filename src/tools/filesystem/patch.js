@@ -22,6 +22,10 @@ export function handler({ diff }) {
   if (!text.startsWith('---') && !text.startsWith('diff ')) {
     return 'PATCH_ERROR_INVALID_DIFF: expected unified diff header (--- / diff).';
   }
+  // Block absolute paths in diffs to prevent writes outside workspace
+  if (/^[+-]{3}\s+\/[^\s]/m.test(text)) {
+    return 'PATCH_ERROR_INVALID_DIFF: absolute paths not allowed in diffs. Use relative paths only.';
+  }
   try {
     execSync(`patch -p1`, {
       cwd: getWorkspace(),

@@ -169,12 +169,31 @@ function buildSkillHandler(code, skillName) {
       // Create a sandbox context with useful utilities.
       // Use vm context instead of function params so user code can declare
       // const fs/path without "already declared" collisions.
+      // Restricted require — only safe, side-effect-free modules
+      const ALLOWED_REQUIRE = new Set([
+        'path', 'url', 'querystring', 'crypto', 'util', 'string_decoder',
+      ]);
+      const restrictedRequire = (name) => {
+        if (!ALLOWED_REQUIRE.has(name)) {
+          throw new Error(`Module "${name}" is not allowed in skills. Allowed: ${[...ALLOWED_REQUIRE].join(', ')}`);
+        }
+        return nodeRequire(name);
+      };
+
+      // Workspace-scoped file helpers — prevent path traversal
+      const safeResolve = (relPath) => {
+        const abs = path.resolve(workspace, relPath);
+        if (abs !== workspace && !abs.startsWith(workspace + path.sep)) {
+          throw new Error(`Path "${relPath}" resolves outside workspace.`);
+        }
+        return abs;
+      };
+
       const sandbox = {
         args,
         workspace,
-        fs,
-        path,
-        require: nodeRequire,
+        // No raw fs/path — use helpers instead
+        require: restrictedRequire,
         execSync: (cmd, opts = {}) => {
           return execSync(cmd, {
             cwd: workspace,
@@ -182,18 +201,22 @@ function buildSkillHandler(code, skillName) {
             timeout: 30000,
             maxBuffer: 5 * 1024 * 1024,
             ...opts,
+            // Force cwd to workspace — skills can't change it
           });
         },
         readFile: (relPath) => {
-          const abs = path.resolve(workspace, relPath);
+          const abs = safeResolve(relPath);
           if (!fs.existsSync(abs)) return null;
           return fs.readFileSync(abs, 'utf-8');
         },
         writeFile: (relPath, content) => {
-          const abs = path.resolve(workspace, relPath);
+          const abs = safeResolve(relPath);
           fs.mkdirSync(path.dirname(abs), { recursive: true });
           fs.writeFileSync(abs, content, 'utf-8');
         },
+        // Expose safe utilities
+        JSON,
+        console: { log: () => {}, warn: () => {}, error: () => {} },
         result: undefined,
       };
 

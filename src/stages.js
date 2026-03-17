@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import config from './config.js';
+import { readFilesTouched } from './state.js';
 
 export const STAGE_ORDER = ['intake', 'discovery', 'planning', 'execution', 'verification', 'finalization'];
 const STAGE_COMPLETE_TAG = 'stage_status: complete';
@@ -20,8 +21,8 @@ export const STAGE_TOOL_ALLOWLIST = {
   discovery: ['read_file', 'list_dir', 'search_files', 'glob', 'run_command', 'think', 'write_file', 'finish'],
   planning: ['think', 'update_plan', 'todowrite', 'todoread', 'save_memory', 'write_file', 'read_file', 'list_dir', 'run_command', 'finish'],
   execution: null,
-  verification: ['run_command', 'read_file', 'search_files', 'lsp', 'write_file', 'think', 'finish'],
-  finalization: ['write_file', 'read_file', 'finish', 'think'],
+  verification: ['run_command', 'read_file', 'search_files', 'lsp', 'write_file', 'edit_file', 'think', 'finish'],
+  finalization: ['write_file', 'edit_file', 'read_file', 'run_command', 'finish', 'think'],
 };
 
 function parseRequiredOutputs(taskText) {
@@ -561,9 +562,17 @@ export function getStageGuidance(stage, step, stageStep) {
     case 'execution':
       return `STAGE: EXECUTION (step ${stageStep}, global ${step}). Implement per plan. Avoid task reinterpretation drift.`;
     case 'verification':
-      return `STAGE: VERIFICATION (step ${stageStep}, global ${step}). Run checks, collect evidence, and set "${STAGE_COMPLETE_TAG}" in .agent/verification-summary.md.`;
+      return `STAGE: VERIFICATION (step ${stageStep}, global ${step}). Run checks, collect evidence, and set "${STAGE_COMPLETE_TAG}" in .agent/verification-summary.md.
+IMPORTANT — Runtime Smoke Test: You MUST write a file called _smoke_test.py (or _smoke_test.js) in the workspace root and run it. Requirements:
+  - Use PACKAGE imports (e.g. "from snake_game.snake import Snake"), NOT "cd package && from snake import..."
+  - Instantiate key classes and call their methods
+  - NO interactive features (no curses.wrapper, no input(), no GUI)
+  - Print "SMOKE OK" at the end
+  - Run from workspace root: python3 _smoke_test.py
+If the smoke test crashes, read the traceback, fix the bug with edit_file, and re-run until "SMOKE OK" prints.
+Only set stage_status: complete AFTER _smoke_test.py prints "SMOKE OK".`;
     case 'finalization':
-      return `STAGE: FINALIZATION (step ${stageStep}, global ${step}). Ensure required outputs exist and are non-empty, then finish.`;
+      return `STAGE: FINALIZATION (step ${stageStep}, global ${step}). Ensure required outputs exist and are non-empty. If any runtime errors remain, fix them with edit_file before calling finish.`;
     default:
       return '';
   }
@@ -706,12 +715,19 @@ export function inspectStageState(stageState, workspace) {
   const implementationReady = missingWorkspaceArtifacts.length === 0;
   const verificationComplete = implementationReady && missingCommandEvidence.length === 0 && invalidVerificationArtifacts.length === 0;
   const finalizationReady = verificationComplete;
+  // Require at least one file modification before advancing past execution or allowing finish.
+  // Prevents the model from skipping to finalization without doing any work.
+  const touched = readFilesTouched();
+  // Only count workspace file modifications, not .agent/ internal files
+  const hasFileModifications = Object.keys(touched.writes || {}).some(
+    f => !f.startsWith('.agent/') && !f.startsWith('.agent\\')
+  );
   const stageReadyToAdvance = (
-    (stageState.currentStage === 'execution' && implementationReady) ||
-    (stageState.currentStage === 'verification' && verificationComplete) ||
+    (stageState.currentStage === 'execution' && implementationReady && hasFileModifications) ||
+    (stageState.currentStage === 'verification' && verificationComplete && hasFileModifications) ||
     (stageState.currentStage === 'finalization' && missingOutputs.length === 0 && invalidContracts.length === 0)
   );
-  const finishAllowed = finalizationReady && missingOutputs.length === 0 && invalidContracts.length === 0 && stageState.currentStage === 'finalization';
+  const finishAllowed = finalizationReady && missingOutputs.length === 0 && invalidContracts.length === 0 && stageState.currentStage === 'finalization' && hasFileModifications;
 
   let stageBlockedReason = '';
   let nextRequiredActionHint = 'Continue current stage work.';
@@ -730,6 +746,9 @@ export function inspectStageState(stageState, workspace) {
   } else if (invalidContracts.length > 0) {
     stageBlockedReason = `Output contracts not satisfied: ${invalidContracts.join(', ')}`;
     nextRequiredActionHint = 'Repair the output artifacts so required headings, sections, and schema keys match.';
+  } else if (!hasFileModifications) {
+    stageBlockedReason = 'No files have been modified yet. You must use edit_file or write_file to make changes before finishing.';
+    nextRequiredActionHint = 'Use edit_file with oldString/newString to fix the bugs, then run verification commands.';
   } else if (stageState.currentStage !== 'finalization') {
     stageBlockedReason = `Stage ${stageState.currentStage} is complete, but runtime has not advanced yet.`;
     nextRequiredActionHint = 'Advance to the next runtime stage.';
@@ -749,6 +768,7 @@ export function inspectStageState(stageState, workspace) {
     finalizationReady,
     stageReadyToAdvance,
     finishAllowed,
+    hasFileModifications,
     stageBlockedReason,
     nextRequiredActionHint,
   };
@@ -1029,6 +1049,10 @@ export function tickAndAdvanceStage(stageState, step, workspace, planText = '') 
 
 export function completionGuard(stageState, workspace) {
   const runtime = inspectStageState(stageState, workspace);
+  // Require that at least one real workspace file was modified (not just .agent/ internals)
+  if (!runtime.hasFileModifications) {
+    return 'Cannot finish: no workspace files were modified. At least one file must be created or edited.';
+  }
   if (runtime.missingWorkspaceArtifacts.length > 0 || runtime.missingOutputs.length > 0) {
     return `Cannot finish: missing required outputs: ${[...runtime.missingWorkspaceArtifacts, ...runtime.missingOutputs].join(', ')}`;
   }

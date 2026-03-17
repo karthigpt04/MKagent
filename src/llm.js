@@ -2,27 +2,62 @@
 // Minimal LLM client for vLLM / OpenAI-compatible endpoints.
 // Zero dependencies — uses Node's native fetch.
 
+import fs from 'node:fs';
+import path from 'node:path';
 import config from './config.js';
+
+// ── LLM Output Logger ──────────────────────────────────────────
+// Logs every LLM request/response to .agent/llm-log.jsonl for analysis.
+let _logFile = null;
+
+export function setLLMLogDir(workspace) {
+  const agentDir = path.join(workspace, config.agentDir || '.agent');
+  if (!fs.existsSync(agentDir)) fs.mkdirSync(agentDir, { recursive: true });
+  _logFile = path.join(agentDir, 'llm-log.jsonl');
+}
+
+function logLLMCall(entry) {
+  if (!_logFile) return;
+  try {
+    fs.appendFileSync(_logFile, JSON.stringify(entry) + '\n');
+  } catch { /* non-critical */ }
+}
 
 // Status codes that are safe to retry (transient server-side issues)
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const RETRY_DELAY_MS = 2000;
 const MAX_RETRIES = 3;
+// 429 rate-limits need much longer backoff — server may be saturated for minutes
+const RATE_LIMIT_MAX_RETRIES = 8;
+const RATE_LIMIT_BASE_DELAY_MS = 5000;
 
 /**
  * fetch() wrapper with exponential backoff.
  * Retries on network errors (fetch failed / ECONNRESET / ETIMEDOUT) and
  * on retryable HTTP status codes (429, 5xx).
+ * 429 gets extra-long retries (up to 8 attempts with 5s/10s/20s/40s... backoff).
  */
 async function fetchWithRetry(url, opts) {
   let lastErr;
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+  let maxAttempts = MAX_RETRIES;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (attempt > 0) {
-      await new Promise(r => setTimeout(r, RETRY_DELAY_MS * attempt));
+      const delay = lastErr?.is429
+        ? Math.min(RATE_LIMIT_BASE_DELAY_MS * Math.pow(2, attempt - 1), 60000)
+        : RETRY_DELAY_MS * attempt;
+      const tag = lastErr?.is429 ? '429 rate-limit' : 'retry';
+      console.error(`  [${tag}] waiting ${(delay / 1000).toFixed(0)}s before attempt ${attempt + 1}/${maxAttempts}...`);
+      await new Promise(r => setTimeout(r, delay));
     }
     try {
       const res = await fetch(url, opts);
-      // HTTP-level retryable error — retry unless this is the last attempt
+      // 429 rate-limit — use extended retry budget
+      if (res.status === 429 && attempt < RATE_LIMIT_MAX_RETRIES - 1) {
+        lastErr = Object.assign(new Error('HTTP 429'), { is429: true });
+        maxAttempts = RATE_LIMIT_MAX_RETRIES;
+        continue;
+      }
+      // Other retryable HTTP errors — standard retry budget
       if (!res.ok && RETRYABLE_STATUS.has(res.status) && attempt < MAX_RETRIES - 1) {
         lastErr = new Error(`HTTP ${res.status}`);
         continue;
@@ -96,11 +131,28 @@ export async function chatCompletion(messages, opts = {}) {
     content = choice.message.reasoning_content;
   }
 
-  return {
+  const result = {
     content: content || '',
     usage: data.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
     finishReason: choice.finish_reason || 'stop',
   };
+
+  // Log full request/response for vLLM optimization
+  logLLMCall({
+    ts: new Date().toISOString(),
+    model: body.model,
+    temperature: body.temperature,
+    max_tokens: body.max_tokens,
+    prompt_tokens: result.usage.prompt_tokens,
+    completion_tokens: result.usage.completion_tokens,
+    total_tokens: result.usage.total_tokens,
+    finish_reason: result.finishReason,
+    input_messages: messages.map(m => ({ role: m.role, content_length: (m.content || '').length })),
+    output_length: result.content.length,
+    output_raw: result.content,
+  });
+
+  return result;
 }
 
 /**
