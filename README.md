@@ -6,16 +6,19 @@ Built to work with any OpenAI-compatible LLM endpoint (vLLM, Ollama, OpenAI, Ant
 
 ## Quick Start
 
+You only need **3 environment variables** to run — everything else auto-detects and auto-scales:
+
 ```bash
-# Clone and install
+# Clone (zero npm dependencies — just Node.js 18+)
 git clone <repo-url>
 cd Advanced-agent-loop
-npm install
+
+# Set your LLM endpoint (any OpenAI-compatible server: vLLM, Ollama, OpenAI, etc.)
+export OPENAI_BASE_URL="http://your-llm-server:8000/v1"
+export OPENAI_MODEL="your-model-id"
+export AGENT_API_KEY="your-key"
 
 # Run with a task
-OPENAI_BASE_URL="http://your-vllm-server:8000/v1" \
-OPENAI_MODEL="your-model-id" \
-AGENT_API_KEY="your-key" \
 node src/cli.js --workspace ./my-project --task "Build a REST API with Express"
 
 # Run with a task file
@@ -28,7 +31,9 @@ node src/cli.js --workspace ./my-project --resume
 node src/cli.js --workspace ./my-project --task "..." --dry-run
 ```
 
-The agent auto-detects the model's context window from the server and scales all parameters accordingly.
+That's it. The agent auto-detects the model's context window from the server and scales all memory, compaction, and output parameters accordingly. No need to edit any source files.
+
+A `.env.example` file is included for reference — copy it to `.env` if you prefer file-based config.
 
 ---
 
@@ -115,20 +120,32 @@ Each stage controls which tools are available and what conditions must be met to
 
 ### Environment Variables
 
+**Required (minimum to run):**
+
+| Variable | Description |
+|----------|-------------|
+| `OPENAI_BASE_URL` | LLM API endpoint (e.g. `http://your-vllm:8000/v1`) |
+| `OPENAI_MODEL` | Model ID as it appears on your server |
+| `AGENT_API_KEY` | API key (also accepts `OPENAI_API_KEY`; leave empty if server has no auth) |
+
+**Optional (all have sensible defaults — only set if you need to override):**
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OPENAI_BASE_URL` | `http://172.30.140.63:9080/v1` | LLM API endpoint |
-| `OPENAI_MODEL` | `gpt-oss-120b` | Model ID |
-| `AGENT_API_KEY` | — | API key (also accepts `OPENAI_API_KEY`) |
-| `AGENT_CONTEXT_WINDOW` | auto-detected | Override context window (tokens) |
+| `AGENT_CONTEXT_WINDOW` | auto-detected from server | Override context window (tokens) |
 | `AGENT_MAX_OUTPUT` | auto-scaled | Max output tokens per step |
+| `AGENT_TEMPERATURE` | `0.2` (or profile-based) | Model temperature |
 | `AGENT_MAX_STEPS` | `0` (unlimited) | Hard step limit |
-| `AGENT_TEMPERATURE` | profile-based | Model temperature |
 | `AGENT_MEMORY_WINDOW` | auto-scaled | Steps kept in working memory |
 | `AGENT_COMPACT_THRESHOLD` | auto-scaled | Char threshold for compaction |
 | `AGENT_COMPACT_INTERVAL` | auto-scaled | Steps between compaction checks |
 | `AGENT_MAX_ERRORS` | `8` | Consecutive errors before termination |
-| `AGENT_ENABLE_STAGES` | `true` | Enable/disable stage system |
+| `AGENT_ENABLE_STAGES` | `true` | Enable/disable 6-phase stage system |
+| `AGENT_REQUIRE_SMOKE_TEST` | `true` | Require smoke test before finish (set `false` for chatbot/non-build tasks) |
+| `AGENT_ALLOWED_COMMANDS` | — | Extra shell command prefixes to allow (comma-separated) |
+| `AGENT_NO_THINKING` | — | Set `1` to suppress thinking tokens (needed for Qwen3, some MiniMax models) |
+
+**Config priority:** env var (highest) > auto-detect from server > model profile > hardcoded fallback
 
 ### Model Profiles
 
@@ -163,15 +180,18 @@ This system is designed to be modular. Here's how to adapt it:
 
 ### Swap the LLM Backend
 
-Edit `src/config.js` or set environment variables:
+Just set the 3 required environment variables — no source file editing needed:
 
 ```bash
 # Any OpenAI-compatible endpoint works
 OPENAI_BASE_URL="http://localhost:11434/v1"  # Ollama
 OPENAI_MODEL="llama3"
+AGENT_API_KEY=""                              # empty if no auth required
 ```
 
-Add a new model profile in `src/config.js` under `MODEL_PROFILES` to tune temperature, context window, and output limits for your model.
+The context window and output limits are auto-detected from the server at startup. If your model's name matches a known profile (e.g. contains "qwen3", "claude", "gpt-4o"), tuned temperature and output limits are applied automatically.
+
+Optionally, you can add a new model profile in `src/config.js` under `MODEL_PROFILES` to fine-tune defaults for your specific model — but this is not required.
 
 ### Add Custom Tools
 
@@ -228,15 +248,19 @@ Disable stages entirely with `AGENT_ENABLE_STAGES=false`.
 ```javascript
 import { runLoop } from './src/loop.js';
 import { setWorkspace } from './src/state.js';
-import config from './src/config.js';
+import { setLLMLogDir } from './src/llm.js';
 
 setWorkspace('/path/to/workspace');
+setLLMLogDir('/path/to/workspace');
 const result = await runLoop({
   task: 'Build a CLI tool',
-  config,
+  workspace: '/path/to/workspace',
   resume: false,
+  onStep: (step, action, toolResult) => {
+    console.log(`Step ${step}: ${action.tool}`);
+  },
 });
-// result = { exitReason, summary, steps, ... }
+// result = { exitReason, summary, totalSteps, totalCharsUsed, compactionCount, memoriesFlushed, skillsCreated }
 ```
 
 ### Customize Context Assembly
@@ -286,11 +310,14 @@ All of these are human-readable markdown or JSON. You can inspect, edit, or pre-
 ## Testing
 
 ```bash
-# Run the parser test suite (57 tests, no API key needed)
+# Run all tests (190 tests, no API key needed)
+node --test tests/parseAction.test.js tests/edge-to-edge.test.js
+
+# Or just the parser suite (57 tests)
 node --test tests/parseAction.test.js
 ```
 
-The parser tests cover: plain JSON, fenced blocks, prose+JSON, thinking blocks, truncated JSON repair, XML tool calls, error classification, and file content with backticks/special characters.
+Tests cover: JSON parsing (plain, fenced, prose+JSON, thinking blocks, truncated repair, XML tool calls, error classification, file content with backticks/special characters), working memory, compaction, routing, tool execution, security (path traversal, command injection, sandbox escape), stage system, and context assembly.
 
 ---
 
@@ -304,12 +331,13 @@ The parser tests cover: plain JSON, fenced blocks, prose+JSON, thinking blocks, 
 | [RESEARCH_REPORT.md](RESEARCH_REPORT.md) | OpenClaw/OpenDevin/Cline comparative research |
 | [AGENTS.md](AGENTS.md) | Operating protocol (used by the agent at runtime) |
 | [SOUL.md](SOUL.md) | Agent identity definition |
-| [changes.md](changes.md) | Detailed bug fix history with code context |
+| [fixed-bugs.md](fixed-bugs.md) | Detailed bug fix history with code context |
 
 ---
 
 ## Requirements
 
-- Node.js 18+ (uses native fetch, node:test)
-- Any OpenAI-compatible LLM endpoint (vLLM, Ollama, OpenAI API, etc.)
-- No npm dependencies beyond the standard library
+- **Node.js 18+** (uses native `fetch`, `node:test`, `node:child_process`)
+- **Any OpenAI-compatible LLM endpoint** — vLLM, Ollama, OpenAI API, Anthropic (via proxy), LiteLLM, etc.
+- **Zero npm dependencies** — runs on Node.js standard library only
+- The model must be able to return JSON tool calls in the format: `{"thought":"...","tool":"...","args":{...}}`

@@ -234,7 +234,7 @@ All values have sensible defaults, can be overridden via environment variables, 
 | Env var | Default | Purpose |
 |---------|---------|---------|
 | `AGENT_API_KEY` / `OPENAI_API_KEY` | — | API key (required unless server allows anonymous) |
-| `AGENT_BASE_URL` / `OPENAI_BASE_URL` | `http://172.30.140.63:9080/v1` | LLM endpoint |
+| `AGENT_BASE_URL` / `OPENAI_BASE_URL` | `http://localhost:8000/v1` | LLM endpoint |
 | `AGENT_MODEL` / `OPENAI_MODEL` | `gpt-oss-120b` | Model ID |
 | `AGENT_CONTEXT_WINDOW` | auto-detected | Token context limit (overrides auto-detect) |
 | `AGENT_MAX_OUTPUT` | auto-scaled | Max output tokens |

@@ -121,6 +121,7 @@ Usage:
   agent --workspace /path/to/project "task"   Specify workspace directory
 
 Options:
+  --task, -t TASK        Set task description directly
   --resume, -r          Resume from .agent/checkpoint.json
   --workspace, -w DIR   Set workspace directory (default: cwd)
   --task-file, -f FILE  Read task description from file
@@ -175,6 +176,9 @@ async function main() {
         break;
       case '--workspace': case '-w':
         workspace = path.resolve(args[++i]);
+        break;
+      case '--task': case '-t':
+        task = args[++i];
         break;
       case '--task-file': case '-f':
         taskFile = args[++i];

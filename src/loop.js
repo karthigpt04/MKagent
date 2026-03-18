@@ -13,8 +13,11 @@
 // The simplest loop that can run for HUNDREDS of steps stably.
 // No framework. No graph. Just step → decide → execute → record → persist.
 
+import fs from 'node:fs';
+import path from 'node:path';
 import config from './config.js';
 import { chatCompletion, countMessageChars } from './llm.js';
+import { snapshotWorkspace, sandboxVerify } from './sandbox-verifier.js';
 import { buildMessages, buildVerificationMessages } from './context.js';
 import { executeTool } from './tools.js';
 import { WorkingMemory } from './memory.js';
@@ -41,6 +44,7 @@ import {
   readRecoveryEvents,
   getFileFreshnessStatus,
   markFileRequiresReread,
+  clearCommandDedup,
 } from './state.js';
 import {
   createInitialStageState,
@@ -91,12 +95,36 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     log(`Loaded ${skills.length} custom skill(s): ${skills.map(s => s.name).join(', ')}`);
   }
 
+  // Snapshot workspace state so the sandbox verifier can diff what actually changed
+  const workspaceSnapshot = resume
+    ? loadWorkspaceSnapshot()   // restore from .agent/workspace-snapshot.json
+    : snapshotWorkspace(getWorkspace());
+
+  if (!resume) {
+    saveWorkspaceSnapshot(workspaceSnapshot);
+  }
+
+  // Record pre-existing test/smoke files — the agent must NOT overwrite these.
+  // They are the authoritative ground-truth tests provided by the task author.
+  const protectedFiles = new Set(
+    Object.keys(workspaceSnapshot).filter(f =>
+      /(_smoke_test\.|_test\.|\btest_|\bspec_|\.test\.|\.spec\.)/.test(f) &&
+      !f.startsWith('.agent/')
+    )
+  );
+  if (protectedFiles.size > 0) {
+    log(`Protected test files (agent may not overwrite): ${[...protectedFiles].join(', ')}`);
+  }
+
   // Loop state variables
   let step, totalCharsUsed, consecutiveErrors, lastErrorTool;
   let lastErrorMessage;
   let lastCompactionStep, compactionCount, memoriesFlushed, skillsCreated;
   let memory, postCompaction, runtimeGuidance, parseErrorStreak, verificationFailures;
   let stageState, stageMisalignedStreak = 0;
+  // Session-level write counter: tracks how many times each file has been written
+  // this session, surviving across compaction boundaries. Used for write-thrash detection.
+  let fileWriteCounters = {};
   // Routing state: pendingFreeze holds the tool chosen last step so next step
   // exposes only that tool + finish (single-step freeze mechanism).
   let pendingFreeze = null;
@@ -115,6 +143,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     compactionCount = cp.compactionCount || 0;
     memoriesFlushed = cp.memoriesFlushed || 0;
     skillsCreated = cp.skillsCreated || 0;
+    fileWriteCounters = cp.fileWriteCounters || {};
     memory = WorkingMemory.fromJSON(cp.workingMemory || []);
     postCompaction = false;
     runtimeGuidance = cp.runtimeGuidance || '';
@@ -155,6 +184,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     compactionCount = 0;
     memoriesFlushed = 0;
     skillsCreated = 0;
+    fileWriteCounters = {};
     memory = new WorkingMemory();
     postCompaction = false;
     runtimeGuidance = '';
@@ -354,6 +384,35 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         }
       }
 
+      // Session write-thrash guard: fires when the same file has been rewritten many
+      // times across compaction boundaries (memory-based churn detection misses this).
+      // Threshold 5 means the agent has tried and failed 5 full rewrites — time to stop.
+      if (Object.keys(fileWriteCounters).length > 0) {
+        const [thrashPath, thrashCount] = Object.entries(fileWriteCounters)
+          .reduce((a, b) => b[1] > a[1] ? b : a, ['', 0]);
+        if (thrashCount >= 5) {
+          const isTestFile = /(_smoke_test|_test\.|test_)/.test(thrashPath);
+          const injectedThought = isTestFile
+            ? `I have rewritten \`${thrashPath}\` ${thrashCount} times this session. Rewriting the test file is not fixing the problem. The bug is in my SOURCE CODE. I must run the test with run_command to see the actual error traceback, then fix the SOURCE module that is failing — NOT rewrite the test.`
+            : `I have rewritten \`${thrashPath}\` ${thrashCount} times this session without resolving the issue. Repeated full rewrites are not working. I must run a validation command to see the current error output, then make ONE targeted fix based on that output.`;
+          action = { thought: injectedThought, tool: 'think', args: { thought: injectedThought } };
+          log(`Step ${step}: [FORCED-THINK] session write-thrash on ${thrashPath} (${thrashCount} writes)`);
+          appendProgress(`\n## Step ${step} — FORCED-THINK (session write-thrash ×${thrashCount} on ${thrashPath})\n${injectedThought}\n`);
+          runtimeGuidance = isTestFile
+            ? `STALL RECOVERY: You have rewritten \`${thrashPath}\` ${thrashCount} times this session. STOP rewriting the test. Run it with run_command, read the error output carefully, find which SOURCE module is broken, fix that file, then rerun the test.`
+            : `STALL RECOVERY: You have rewritten \`${thrashPath}\` ${thrashCount} times without fixing the issue. Run a test/validation command NOW to see the current error. Then make ONE targeted fix. Do NOT rewrite the whole file again until you have read the actual error output.`;
+          // Halve the counter so this fires again if thrashing resumes, but doesn't trigger every step
+          fileWriteCounters[thrashPath] = Math.floor(thrashCount / 2);
+          trackRecoveryEvent(
+            'session_write_thrash',
+            `${thrashPath} written ${thrashCount} times`,
+            injectedThought,
+            { stage: stageState?.currentStage || '', step, target: thrashPath }
+          );
+          break forceInject;
+        }
+      }
+
       // ── Normal path: call LLM ─────────────────────────────
       try {
         llmResponse = await chatCompletion(messages);
@@ -511,6 +570,27 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       continue;
     }
 
+    // ── 5b. Protected file guard ─────────────────────────────
+    // Block write_file / edit_file on pre-existing test files. These were provided
+    // by the task author as authoritative tests and must not be modified by the agent.
+    if (['write_file', 'edit_file'].includes(action.tool) && protectedFiles.size > 0) {
+      const targetPath = String(action.args?.path || '');
+      const targetBase = targetPath.split('/').pop(); // basename only
+      if (protectedFiles.has(targetPath) || protectedFiles.has(targetBase)) {
+        const guardMsg = `PROTECTED: \`${targetPath}\` is an authoritative test file provided by the task author. You MUST NOT modify it. Fix your SOURCE CODE to make this test pass instead. Run \`node ${targetPath}\` to see the exact failure, then edit the source module.`;
+        log(`Step ${step}: [PROTECTED-FILE] blocked write to ${targetPath}`);
+        appendProgress(`\n## Step ${step} — ${action.tool}\n**Thought:** ${action.thought || 'none'}\n**Args:** ${JSON.stringify(action.args)}\n`);
+        appendProgress(`**Result:** ❌ ${guardMsg}\n`);
+        memory.push({ step, action: action.tool, args: action.args, result: guardMsg, error: true, timestamp: Date.now() });
+        consecutiveErrors++;
+        lastErrorTool = action.tool;
+        runtimeGuidance = guardMsg;
+        trackRecoveryEvent('protected_file_blocked', targetPath, guardMsg, { stage: stageState?.currentStage || '', step, target: targetPath });
+        saveState();
+        continue;
+      }
+    }
+
     // ── 6. Execute Tool ──────────────────────────────────────
     // Log action BEFORE execution (crash safety)
     appendProgress(`\n## Step ${step} — ${action.tool}\n**Thought:** ${action.thought || 'none'}\n**Args:** ${JSON.stringify(action.args)}\n`);
@@ -528,6 +608,14 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     // Track skill creation (createSkill() already calls loadSkills() internally)
     if (action.tool === 'create_skill' && !toolError) {
       skillsCreated++;
+    }
+
+    // Track session-level write counts for write-thrash detection (survives compaction)
+    if (action.tool === 'write_file' && !toolError) {
+      const writePath = String(action.args?.path || '');
+      if (writePath && !writePath.startsWith('.agent/')) {
+        fileWriteCounters[writePath] = (fileWriteCounters[writePath] || 0) + 1;
+      }
     }
 
     // Schedule tool freeze for next step (expose only this tool + finish).
@@ -707,19 +795,32 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       // repeatedly until the force-accept threshold kicks in.
       // Require SMOKE OK in the result — just running the smoke test isn't enough,
       // it must actually pass. Check both current memory and compacted context.
-      const smokeTestEvidence = memory.entries.some(e =>
+      // Disable with AGENT_REQUIRE_SMOKE_TEST=false for chatbot / non-build tasks.
+      const smokeTestEvidence = !config.requireSmokeTest || memory.entries.some(e =>
         e.action === 'run_command' && !e.error &&
-        String(e.result || '').includes('SMOKE OK')
+        String(e.result || '').includes('SMOKE OK') &&
+        // Reject console.assert-style fake passes: assert failure is printed to stderr
+        // but the process still exits 0 and prints "SMOKE OK" at the end.
+        !String(e.result || '').includes('Assertion failed:')
       );
       if (!smokeTestEvidence) {
-        // Check if a smoke test file already exists but is failing
+        // Prefer pre-existing authoritative test files (from snapshot) — direct agent to run those first.
+        const authTests = [...protectedFiles].filter(f => TEST_FILE_PATTERN.test(f));
         const smokeTestRan = memory.entries.some(e =>
           e.action === 'run_command' &&
-          String(e.args?.command || '').includes('_smoke_test')
+          (String(e.args?.command || '').includes('_smoke_test') || String(e.args?.command || '').includes('_test'))
         );
-        const smokeMsg = smokeTestRan
-          ? 'Finish BLOCKED: Your smoke test ran but did NOT print "SMOKE OK". This means your SOURCE CODE has bugs. Do NOT rewrite _smoke_test.py — instead read the error traceback, identify which source module is broken, and fix THAT file. Then re-run _smoke_test.py.'
-          : 'Finish BLOCKED: No runtime smoke test detected. You MUST write a _smoke_test.py (or _smoke_test.js) file in the workspace root, run it with run_command, and get "SMOKE OK" output BEFORE calling finish. The smoke test must import key modules using package imports, instantiate classes, call methods, and print "SMOKE OK" at the end. Do NOT use curses, input(), or any interactive features.';
+        let smokeMsg;
+        if (authTests.length > 0) {
+          const testList = authTests.map(f => `\`node ${f}\``).join(', ');
+          smokeMsg = smokeTestRan
+            ? `Finish BLOCKED: No passing test detected. Pre-existing authoritative tests exist: ${testList}. Run them with run_command. If they fail, your SOURCE CODE has a bug — fix the source, not the test. The test must print "SMOKE OK" at the end.`
+            : `Finish BLOCKED: You must verify your work before finishing. Run the pre-existing test file(s): ${testList}. If all pass, they will print "SMOKE OK". Do NOT write new test files — use the ones already in the workspace.`;
+        } else {
+          smokeMsg = smokeTestRan
+            ? 'Finish BLOCKED: Your smoke test ran but did NOT produce a clean "SMOKE OK" (either it never printed it, or it printed assertion failures before it). Do NOT rewrite the smoke test file. Your SOURCE CODE has a bug. Run the smoke test with run_command, read the error output carefully, find which source module is failing, fix THAT file, then rerun the smoke test.'
+            : 'Finish BLOCKED: No passing smoke test detected. Write a _smoke_test.js (or _smoke_test.py) that: (1) imports the key exported functions/classes, (2) calls them with known inputs, (3) uses throw-based assertions — NOT console.assert, which exits 0 even on failure — so the process exits with a non-zero code when a check fails, (4) prints "SMOKE OK" only after ALL checks pass. Run it with run_command. It must exit 0 and print "SMOKE OK" with no assertion errors before it.';
+        }
         log(`Smoke test gate: BLOCKED (attempt ${verificationFailures + 1})`);
         runtimeGuidance = smokeMsg;
         memory.push({
@@ -737,9 +838,9 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         continue;
       }
 
-      // Verification step (pass memory for evidence-based verification)
-      const verified = await verifyCompletion(summary, memory, verificationFailures);
-      if (verified) {
+      // Sandbox verification — diffs workspace changes and runs an LLM judge
+      const sandboxResult = await sandboxVerify(readTask(), getWorkspace(), workspaceSnapshot, verificationFailures, memory.getRecent(30));
+      if (sandboxResult.verified) {
         // Save completion memory
         saveMemory(
           `Task completed: ${summary.slice(0, 300)}`,
@@ -750,16 +851,20 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         saveState();
         return result('completed', summary);
       } else {
-        log('Verification failed — continuing loop');
+        log(`Sandbox verification failed: ${sandboxResult.reason}`);
         trackRecoveryEvent(
           'finish_verification_failed',
           summary.slice(0, 200),
           'Repair missing evidence, update artifacts, and only then call finish again.',
           { stage: stageState?.currentStage || '', step }
         );
-        const escalation = verificationFailures >= 2
-          ? `CRITICAL (attempt ${verificationFailures + 1}): Your finish was rejected AGAIN. You MUST: 1) Write _smoke_test.py that imports key classes using package imports, 2) Run it with run_command, 3) Fix any errors until it prints "SMOKE OK", 4) ONLY THEN call finish.`
-          : 'Your completion was not verified. Before calling finish again: 1) Write and run a _smoke_test.py, 2) Update the plan to mark completed subtasks with [x], 3) Verify your work actually produced the expected output, 4) Include specific evidence in your finish summary.';
+        const escalation = config.requireSmokeTest
+          ? (verificationFailures >= 2
+            ? `CRITICAL (attempt ${verificationFailures + 1}): Your finish was rejected AGAIN. Verifier reason: ${sandboxResult.reason}. You MUST: 1) Write _smoke_test.py that imports key classes using package imports, 2) Run it with run_command, 3) Fix any errors until it prints "SMOKE OK", 4) ONLY THEN call finish.`
+            : `Your completion was not verified. Verifier reason: ${sandboxResult.reason}. Before calling finish again: 1) Write and run a _smoke_test.py, 2) Update the plan to mark completed subtasks with [x], 3) Verify your work actually produced the expected output, 4) Include specific evidence in your finish summary.`)
+          : (verificationFailures >= 2
+            ? `CRITICAL (attempt ${verificationFailures + 1}): Your finish was rejected AGAIN. Verifier reason: ${sandboxResult.reason}. Re-read the original task requirements, check which deliverables are missing or broken, fix them, then call finish with specific evidence of what you fixed.`
+            : `Your completion was not verified. Verifier reason: ${sandboxResult.reason}. Before calling finish again: 1) Re-read the original task requirements, 2) Check that all required files exist and are correct, 3) Run any relevant commands to confirm the work is done, 4) Include specific evidence in your finish summary.`);
         memory.push({
           step,
           subStep: 'verification_failed',
@@ -771,6 +876,9 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         });
         verificationFailures++;
         consecutiveErrors++;
+        // Clear command dedup so the agent can re-run the same verification
+        // commands as fresh evidence on the next attempt.
+        clearCommandDedup();
         // Don't break — continue the loop
       }
     }
@@ -795,6 +903,21 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
   throw new Error('Unreachable: unbounded loop exited unexpectedly.');
 
   // ── Helpers ────────────────────────────────────────────────
+  function saveWorkspaceSnapshot(snapshot) {
+    try {
+      const p = path.join(getWorkspace(), config.agentDir, 'workspace-snapshot.json');
+      fs.writeFileSync(p, JSON.stringify(snapshot), 'utf-8');
+    } catch { /* non-fatal */ }
+  }
+
+  function loadWorkspaceSnapshot() {
+    try {
+      const p = path.join(getWorkspace(), config.agentDir, 'workspace-snapshot.json');
+      if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, 'utf-8'));
+    } catch { /* ignore */ }
+    return {};
+  }
+
   function saveState() {
     const recentRecoveryEvent = readRecoveryEvents().slice(-1)[0] || null;
     saveCheckpoint({
@@ -807,6 +930,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       compactionCount,
       memoriesFlushed,
       skillsCreated,
+      fileWriteCounters,
       parseErrorStreak,
       stageMisalignedStreak,
       runtimeGuidance,
@@ -1889,9 +2013,13 @@ async function verifyCompletion(summary, memory, priorFailures = 0) {
         }
       } catch {}
 
-      // Fallback: check for positive keywords
+      // Fallback: keyword check — require positive signal WITHOUT negation nearby
       const lower = text.toLowerCase();
-      return lower.includes('verified') || lower.includes('complete') || lower.includes('true');
+      const hasPositive = lower.includes('verified') || lower.includes('complete') || lower.includes('true');
+      const hasNegative = lower.includes('not verified') || lower.includes('not complete') || lower.includes('incomplete')
+        || lower.includes('false') || lower.includes('fail') || lower.includes('missing')
+        || lower.includes('not true') || lower.includes('rejected');
+      return hasPositive && !hasNegative;
     } catch (err) {
       lastErr = err;
       if (attempt < MAX_RETRIES) {
@@ -1903,9 +2031,13 @@ async function verifyCompletion(summary, memory, priorFailures = 0) {
   }
 
   log(`Verification failed after ${MAX_RETRIES + 1} attempts: ${lastErr?.message || 'unknown error'} — rejecting completion.`);
+  // Force-accept only when: (a) LLM verification itself keeps failing (network/parse),
+  // NOT when the LLM says the task is genuinely incomplete. The threshold is high
+  // enough that the agent must have retried many times. With smoke test enabled,
+  // the hard gate already blocks unverified completions, so this is a last resort.
   if ((priorFailures + 1) >= MAX_TOTAL_FAILURES) {
-    log(`Verification forced-accept after ${priorFailures + 1} total failures.`);
-    saveMemory('Forced task completion after repeated verification failures', 'experience', ['verification', 'forced']);
+    log(`Verification forced-accept after ${priorFailures + 1} total failures (verification LLM unreliable).`);
+    saveMemory('Forced task completion after repeated verification failures — LLM verification was unreliable, not necessarily task complete', 'experience', ['verification', 'forced']);
     return true;
   }
   return false;

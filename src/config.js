@@ -118,7 +118,7 @@ if (profile.noThinking && !process.env.AGENT_NO_THINKING) {
 const config = {
   // ── LLM Provider ──────────────────────────────────────────────
   provider: profile.provider || 'vllm',
-  baseURL: process.env.AGENT_BASE_URL || process.env.OPENAI_BASE_URL || 'http://172.30.140.63:8000/v1',
+  baseURL: process.env.AGENT_BASE_URL || process.env.OPENAI_BASE_URL || 'http://localhost:8000/v1',
   model: modelId,
   apiKey: process.env.AGENT_API_KEY ?? process.env.OPENAI_API_KEY ?? '',
   contextWindow: parseInt(process.env.AGENT_CONTEXT_WINDOW || String(profile.contextWindow || 32000), 10),
@@ -150,6 +150,7 @@ const config = {
   maxConsecutiveErrors: parseInt(process.env.AGENT_MAX_ERRORS || '8', 10),
   maxSameToolErrors: parseInt(process.env.AGENT_MAX_SAME_ERRORS || '3', 10),
   verifyMaxFailures: parseInt(process.env.AGENT_VERIFY_MAX_FAILURES || '3', 10),
+  requireSmokeTest: process.env.AGENT_REQUIRE_SMOKE_TEST !== 'false',  // Set to 'false' to skip smoke test gate
 
   // ── Identity Layer (OpenClaw SOUL.md System) ──────────────────
   soulFile: 'SOUL.md',                        // Agent identity — who it is

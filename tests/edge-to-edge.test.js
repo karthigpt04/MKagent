@@ -459,7 +459,7 @@ describe('8. Security — Command Execution', () => {
   });
 
   test('8.2 Disallowed command prefix blocked', () => {
-    const result = executeRegistryTool('run_command', { command: 'curl http://evil.com' });
+    const result = executeRegistryTool('run_command', { command: 'sudo rm -rf /' });
     assert.equal(result.error, true);
     assert.ok(result.result.includes('Blocked'));
   });

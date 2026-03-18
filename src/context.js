@@ -479,19 +479,34 @@ export function buildVerificationMessages(taskSummary, memory) {
 
   // Check if a runtime smoke test was executed (must be _smoke_test file, not just any import check)
   // Require SMOKE OK in the result — running the smoke test isn't enough, it must pass
+  const smokeTestRequired = config.requireSmokeTest;
   const smokeTestRan = memory ? memory.entries.some(e =>
     e.action === 'run_command' && !e.error &&
     String(e.result || '').includes('SMOKE OK')
   ) : false;
 
+  const smokeTestSystemRule = smokeTestRequired
+    ? 'IMPORTANT: For application tasks, a runtime smoke test must have been run (a script that instantiates key classes and calls methods without user interaction). If no smoke test was run, verification MUST fail with reason explaining a smoke test is needed.'
+    : 'Smoke testing is disabled for this session. Verify based on actual file changes, command outputs, and task requirements only.';
+
+  const smokeTestSection = !smokeTestRequired
+    ? 'Smoke test: DISABLED (not required for this task type)'
+    : smokeTestRan
+      ? 'PASSED — A smoke test was executed successfully.'
+      : 'NOT RUN — No runtime smoke test was detected. For application tasks, the agent must write and run a smoke test script that instantiates key classes and calls methods without user interaction.';
+
+  const smokeTestVerifyRule = smokeTestRequired
+    ? 'If this is an application task and no smoke test was run, verification should FAIL.'
+    : 'Smoke test is not required — verify based on whether the actual deliverables (files, outputs) match the task requirements.';
+
   return [
     {
       role: 'system',
-      content: 'You are a code reviewer verifying whether a task was completed correctly. Focus on the ACTUAL ACTIONS taken and their results — not just the plan status (the agent may have completed work without updating plan checkboxes). IMPORTANT: For application tasks, a runtime smoke test must have been run (a script that instantiates key classes and calls methods without user interaction). If no smoke test was run, verification MUST fail with reason explaining a smoke test is needed. Respond with JSON: { "verified": true/false, "reason": "..." }',
+      content: `You are a code reviewer verifying whether a task was completed correctly. Focus on the ACTUAL ACTIONS taken and their results — not just the plan status (the agent may have completed work without updating plan checkboxes). ${smokeTestSystemRule} Respond with JSON: { "verified": true/false, "reason": "..." }`,
     },
     {
       role: 'user',
-      content: `## Original Task\n${task}\n\n## Plan Status\n${planStatus}\n\n## Recent Actions (evidence of work done)\n${recentActions}\n\n## Files Modified\n${filesModified.length ? filesModified.join('\n') : 'none'}\n\n## Successful Commands\n${commandsSucceeded.length ? commandsSucceeded.join('\n') : 'none'}\n\n## Runtime Smoke Test\n${smokeTestRan ? 'PASSED — A smoke test was executed successfully.' : 'NOT RUN — No runtime smoke test was detected. For application tasks, the agent must write and run a smoke test script that instantiates key classes and calls methods without user interaction.'}\n\n## Agent's Completion Summary\n${taskSummary}\n\n---\nBased on the ACTUAL ACTIONS and their results, is this task complete? The plan checkboxes may be stale — focus on whether the work was actually done (files created, commands run successfully, tests passing, etc). If this is an application task and no smoke test was run, verification should FAIL.`,
+      content: `## Original Task\n${task}\n\n## Plan Status\n${planStatus}\n\n## Recent Actions (evidence of work done)\n${recentActions}\n\n## Files Modified\n${filesModified.length ? filesModified.join('\n') : 'none'}\n\n## Successful Commands\n${commandsSucceeded.length ? commandsSucceeded.join('\n') : 'none'}\n\n## Runtime Smoke Test\n${smokeTestSection}\n\n## Agent's Completion Summary\n${taskSummary}\n\n---\nBased on the ACTUAL ACTIONS and their results, is this task complete? The plan checkboxes may be stale — focus on whether the work was actually done (files created, commands run successfully, tests passing, etc). ${smokeTestVerifyRule}`,
     },
   ];
 }

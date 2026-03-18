@@ -445,6 +445,14 @@ export function trackCommand(cmd, exitCode, outputSnippet, meta = {}) {
   writeCommandsRun(commands);
 }
 
+/** Clear the command dedup history so previously-skipped commands can run again.
+ *  Call this after a finish rejection so the agent can re-run verification commands
+ *  as fresh evidence without hitting the duplicate guard.
+ */
+export function clearCommandDedup() {
+  writeCommandsRun([]);
+}
+
 export function trackRecoveryEvent(type, trigger, correctiveAction, meta = {}) {
   const events = readRecoveryEvents();
   events.push({

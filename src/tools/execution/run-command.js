@@ -51,10 +51,41 @@ function wasRecentlySuccessful(command, lookback = 20) {
   );
 }
 
-const ALLOWED_PREFIXES = [
-  'npm ', 'node ', 'npx ', 'python', 'python3', 'git ',
-  'cd ', 'cat ', 'ls ', 'find ', 'grep ', 'echo ', 'printf ', 'mkdir ', 'cp ', 'mv ', 'rm ', 'bash ', 'pwd', 'sed ', 'head ', 'touch ',
+// Default command allowlist. Extend via AGENT_ALLOWED_COMMANDS env var (comma-separated prefixes).
+const DEFAULT_PREFIXES = [
+  // JavaScript / Node.js
+  'npm ', 'node ', 'npx ', 'yarn ', 'pnpm ', 'bun ', 'deno ', 'tsc ', 'jest ', 'mocha ', 'eslint ', 'prettier ',
+  // Python
+  'python', 'python3', 'pip ', 'pip3 ', 'pytest ', 'uv ',
+  // Rust
+  'cargo ', 'rustc ',
+  // Go
+  'go ',
+  // Java / JVM
+  'java ', 'javac ', 'mvn ', 'gradle ',
+  // C / C++
+  'make ', 'cmake ', 'gcc ', 'g++ ', 'cc ',
+  // .NET
+  'dotnet ',
+  // Ruby
+  'ruby ', 'bundle ', 'gem ', 'rake ',
+  // Git
+  'git ',
+  // Docker
+  'docker ', 'docker-compose ',
+  // Shell utilities
+  'cd ', 'cat ', 'ls ', 'find ', 'grep ', 'echo ', 'printf ', 'mkdir ', 'cp ', 'mv ', 'rm ',
+  'bash ', 'sh ', 'pwd', 'sed ', 'head ', 'tail ', 'touch ', 'chmod ', 'chown ',
+  'awk ', 'sort ', 'uniq ', 'wc ', 'diff ', 'tar ', 'zip ', 'unzip ',
+  'which ', 'env ', 'test ', 'true', 'false', 'curl ', 'wget ',
 ];
+
+const ALLOWED_PREFIXES = (() => {
+  const extra = process.env.AGENT_ALLOWED_COMMANDS;
+  if (!extra) return DEFAULT_PREFIXES;
+  const custom = extra.split(',').map(s => s.trim()).filter(Boolean);
+  return [...DEFAULT_PREFIXES, ...custom];
+})();
 
 function normalizeSegment(segment) {
   let text = String(segment || '').trim();
