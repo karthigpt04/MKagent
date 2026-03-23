@@ -272,7 +272,7 @@ export async function runLoop({
     identicalStreak = 0;
 
     // ── 7. Execute ────────────────────────────────────────────────────────────
-    const { result, error } = executeRegistryTool(toolName, toolArgs);
+    const { result, error } = await executeRegistryTool(toolName, toolArgs);
 
     history.push({
       step: step + 1, action: toolName, args: toolArgs, error,

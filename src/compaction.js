@@ -25,10 +25,11 @@ Your summary MUST include these sections:
 1. **Task Anchor** — One-sentence restatement of the overall goal
 2. **Files Changed** — List every file created, modified, or deleted
 3. **Commands Run** — List important commands and their outcomes
-4. **Key Decisions** — Architecture choices, library selections, approach changes
-5. **Current State** — What is working, what is broken, what is partially done
-6. **Learnings** — Important discoveries about the project/codebase
-7. **Where I Left Off** — Exact state of the last subtask being worked on
+4. **Browser Actions Completed** — List ALL browser steps completed so far (navigations, clicks, form fills, screenshots). Include URLs visited, items added to cart, forms submitted. This is CRITICAL — the agent must know what browser work is already done so it does NOT repeat it.
+5. **Key Decisions** — Architecture choices, library selections, approach changes
+6. **Current State** — What is working, what is broken, what is partially done
+7. **Learnings** — Important discoveries about the project/codebase
+8. **Where I Left Off** — Exact state of the last subtask being worked on. For browser tasks, include the current page URL and what the next browser action should be.
 
 Rules:
 - Be extremely concise but miss NOTHING important
@@ -196,8 +197,10 @@ function buildFallbackSummary(rawEntries, fromStep, toStep, existingSummary, anc
 
   const filesChanged = new Set();
   const commandsRun = [];
+  const browserActions = [];
   const errors = [];
   const decisions = [];
+  let lastBrowserUrl = null;
 
   for (const e of rawEntries) {
     if ((e.action === 'write_file' || e.action === 'edit_file') && !e.error && e.args?.path) {
@@ -206,6 +209,26 @@ function buildFallbackSummary(rawEntries, fromStep, toStep, existingSummary, anc
     if (e.action === 'run_command' && e.args?.command) {
       const status = e.error ? 'FAILED' : 'OK';
       commandsRun.push(`${e.args.command.slice(0, 80)} [${status}]`);
+    }
+    // Track browser actions for fallback summary
+    if (e.action === 'browser' && !e.error) {
+      const ba = e.args || {};
+      const status = e.error ? 'FAILED' : 'OK';
+      if (ba.action === 'navigate') {
+        browserActions.push(`Navigated to ${ba.url} [${status}]`);
+        lastBrowserUrl = ba.url;
+      } else if (ba.action === 'type') {
+        browserActions.push(`Typed "${String(ba.text || '').slice(0, 30)}" into "${ba.selector}" [${status}]`);
+      } else if (ba.action === 'click') {
+        browserActions.push(`Clicked "${ba.selector}" [${status}]`);
+      } else if (ba.action === 'screenshot') {
+        browserActions.push(`Screenshot taken [${status}]`);
+      } else {
+        browserActions.push(`${ba.action}(${ba.selector || ''}) [${status}]`);
+      }
+      // Track current URL from results
+      const urlMatch = (e.result || '').match(/https?:\/\/[^\s)]+/);
+      if (urlMatch) lastBrowserUrl = urlMatch[0];
     }
     if (e.error && !['parse_error', 'parse_error_streak', 'loop_guard'].includes(e.action)) {
       errors.push(`${e.action}: ${(e.result || '').slice(0, 150)}`);
@@ -219,6 +242,13 @@ function buildFallbackSummary(rawEntries, fromStep, toStep, existingSummary, anc
   const fileLines = [...filesChanged].map((file) => `${file} — modified; re-read current file before relying on earlier fix assumptions`);
   sections.push(`## Files Changed (steps ${fromStep}-${toStep})\n${fileLines.join('\n') || 'none'}`);
   sections.push(`## Commands Run\n${commandsRun.slice(-10).join('\n') || 'none'}`);
+
+  // Browser actions section — critical for preventing re-navigation after compaction
+  if (browserActions.length > 0) {
+    const browserLines = browserActions.slice(-15).join('\n');
+    const currentPage = lastBrowserUrl ? `\nCurrent browser URL: ${lastBrowserUrl}` : '';
+    sections.push(`## Browser Actions Completed\n${browserLines}${currentPage}\nDo NOT re-navigate to URLs already visited above.`);
+  }
 
   if (errors.length > 0) {
     sections.push(`## Errors (unresolved)\n${errors.slice(-5).join('\n')}`);

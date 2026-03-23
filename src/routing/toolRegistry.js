@@ -36,6 +36,7 @@ import * as updateMemory from '../tools/memory/update-memory.js';
 
 import * as updateIdentity from '../tools/identity/update-identity.js';
 import * as createSkill    from '../tools/skills/create-skill.js';
+import * as browser        from '../tools/browser/browser.js';
 import { normalizeToolArgs, validateToolArgs, isToolFailureResult } from '../tools/utils/contract.js';
 
 // ── Category definitions ──────────────────────────────────────────────────────
@@ -83,6 +84,10 @@ const RAW_CATEGORIES = {
 
   skills: [
     { mod: createSkill, priority: 1 },
+  ],
+
+  browser: [
+    { mod: browser, priority: 1 },
   ],
 };
 
@@ -162,10 +167,13 @@ const TOOL_ALIASES = new Map([
   ['execute',    'run_command'],
   ['list_files', 'list_dir'],
   ['ls',         'list_dir'],
+  ['browse',     'browser'],
+  ['open_browser', 'browser'],
+  ['web_browser', 'browser'],
 ]);
 
-/** Execute a tool by name with args.  Returns { result, error }. */
-export function executeRegistryTool(name, args) {
+/** Execute a tool by name with args.  Returns { result, error }. Supports async handlers. */
+export async function executeRegistryTool(name, args) {
   const resolvedName = TOOL_ALIASES.get(name) ?? name;
   const entry = FLAT.get(resolvedName);
   if (!entry) {
@@ -181,7 +189,9 @@ export function executeRegistryTool(name, args) {
   }
   try {
     const raw = entry.handler(normalizedArgs);
-    const result = String(raw ?? '');
+    // Support async handlers (e.g. browser tool) — await if it's a Promise
+    const resolved = (raw instanceof Promise) ? await raw : raw;
+    const result = String(resolved ?? '');
     return { result, error: isToolFailureResult(resolvedName, result) };
   } catch (err) {
     return { result: `Tool error (${name}): ${err.message}`, error: true };

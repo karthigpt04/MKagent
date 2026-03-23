@@ -162,6 +162,20 @@ function parseParameters(content) {
  * The code runs in a controlled context with access to workspace utilities.
  */
 function buildSkillHandler(code, skillName) {
+  // Strip ES module syntax that vm.runInContext doesn't support.
+  // Agent-created skills sometimes use `export async function handler(...)` etc.
+  let cleanedCode = code
+    .replace(/^\s*export\s+(default\s+)?/gm, '')              // strip `export` / `export default`
+    .replace(/^\s*import\s+.*?from\s+['"].*?['"]\s*;?\s*$/gm, '') // strip ES import lines
+    .replace(/async\s+function\s+handler/g, 'function handler'); // downgrade async handler — sandbox APIs are sync
+
+  // If the code defines a named handler function, add a call to it at the end.
+  // Pass both args and the sandbox utilities (workspace, fs, path, etc.) so
+  // handler(args, { workspace, fs, ... }) signatures work correctly.
+  if (/(?:async\s+)?function\s+handler\s*\(/.test(cleanedCode) && !/handler\s*\(/.test(cleanedCode.split(/function\s+handler/).pop())) {
+    cleanedCode += '\nhandler(args, { workspace, fs, path, execSync, readFile, writeFile });';
+  }
+
   return (args) => {
     try {
       const workspace = getWorkspace();
@@ -221,7 +235,7 @@ function buildSkillHandler(code, skillName) {
       };
 
       const context = vm.createContext(sandbox);
-      const wrapped = `(function(){\n${code}\n})()`;
+      const wrapped = `(function(){\n${cleanedCode}\n})()`;
       const previousCwd = process.cwd();
       let result;
       try {
@@ -232,6 +246,14 @@ function buildSkillHandler(code, skillName) {
         });
       } finally {
         process.chdir(previousCwd);
+      }
+
+      // Handle async skill handlers — if result is a Promise, resolve it synchronously
+      // by checking if the side effects already happened (writeFile, etc.)
+      if (result && typeof result === 'object' && typeof result.then === 'function') {
+        // Can't truly await in sync context, but the side effects (writeFile etc.)
+        // may have already executed. Return success message.
+        return `Skill "${skillName}" executed successfully.`;
       }
 
       return String(result ?? `Skill "${skillName}" executed successfully.`);

@@ -309,15 +309,15 @@ describe('4. Tool Registry', () => {
     assert.throws(() => { REGISTRY.newCategory = []; }, /Cannot add property/);
   });
 
-  test('4.8 Tool aliases resolve correctly', () => {
+  test('4.8 Tool aliases resolve correctly', async () => {
     // executeRegistryTool resolves aliases internally
-    const result = executeRegistryTool('bash', { command: 'echo test' });
+    const result = await executeRegistryTool('bash', { command: 'echo test' });
     // Should not return "Unknown tool: bash"
     assert.ok(!result.result.includes('Unknown tool'), 'bash alias should resolve to run_command');
   });
 
-  test('4.9 Unknown tool returns error', () => {
-    const result = executeRegistryTool('nonexistent_tool_xyz', {});
+  test('4.9 Unknown tool returns error', async () => {
+    const result = await executeRegistryTool('nonexistent_tool_xyz', {});
     assert.equal(result.error, true);
     assert.ok(result.result.includes('Unknown tool'));
   });
@@ -452,51 +452,51 @@ describe('8. Security — Command Execution', () => {
   beforeEach(() => setupTestWorkspace());
   afterEach(() => cleanupTestWorkspace());
 
-  test('8.1 Allowed command executes', () => {
-    const result = executeRegistryTool('run_command', { command: 'echo hello' });
+  test('8.1 Allowed command executes', async () => {
+    const result = await executeRegistryTool('run_command', { command: 'echo hello' });
     assert.equal(result.error, false);
     assert.ok(result.result.includes('hello'));
   });
 
-  test('8.2 Disallowed command prefix blocked', () => {
-    const result = executeRegistryTool('run_command', { command: 'sudo rm -rf /' });
+  test('8.2 Disallowed command prefix blocked', async () => {
+    const result = await executeRegistryTool('run_command', { command: 'sudo rm -rf /' });
     assert.equal(result.error, true);
     assert.ok(result.result.includes('Blocked'));
   });
 
-  test('8.3 Backtick injection blocked', () => {
-    const result = executeRegistryTool('run_command', { command: 'echo `whoami`' });
+  test('8.3 Backtick injection blocked', async () => {
+    const result = await executeRegistryTool('run_command', { command: 'echo `whoami`' });
     assert.equal(result.error, true);
     assert.ok(result.result.includes('Blocked'));
   });
 
-  test('8.4 $() command substitution blocked', () => {
-    const result = executeRegistryTool('run_command', { command: 'echo $(cat /etc/passwd)' });
+  test('8.4 $() command substitution blocked', async () => {
+    const result = await executeRegistryTool('run_command', { command: 'echo $(cat /etc/passwd)' });
     assert.equal(result.error, true);
     assert.ok(result.result.includes('Blocked'));
   });
 
-  test('8.5 Process substitution blocked', () => {
-    const result = executeRegistryTool('run_command', { command: 'cat <(echo secret)' });
+  test('8.5 Process substitution blocked', async () => {
+    const result = await executeRegistryTool('run_command', { command: 'cat <(echo secret)' });
     assert.equal(result.error, true);
     assert.ok(result.result.includes('Blocked'));
   });
 
-  test('8.6 Single-quoted backticks allowed (safe in shell)', () => {
-    const result = executeRegistryTool('run_command', { command: "echo 'not a `backtick` injection'" });
+  test('8.6 Single-quoted backticks allowed (safe in shell)', async () => {
+    const result = await executeRegistryTool('run_command', { command: "echo 'not a `backtick` injection'" });
     assert.equal(result.error, false);
     assert.ok(result.result.includes('backtick'));
   });
 
-  test('8.7 Chained allowed commands work', () => {
-    const result = executeRegistryTool('run_command', { command: 'echo a && echo b' });
+  test('8.7 Chained allowed commands work', async () => {
+    const result = await executeRegistryTool('run_command', { command: 'echo a && echo b' });
     assert.equal(result.error, false);
     assert.ok(result.result.includes('a'));
     assert.ok(result.result.includes('b'));
   });
 
-  test('8.8 Pipe to allowed command works', () => {
-    const result = executeRegistryTool('run_command', { command: 'echo hello | grep hello' });
+  test('8.8 Pipe to allowed command works', async () => {
+    const result = await executeRegistryTool('run_command', { command: 'echo hello | grep hello' });
     assert.equal(result.error, false);
   });
 });
@@ -857,63 +857,63 @@ describe('14. Filesystem Tools', () => {
   beforeEach(() => setupTestWorkspace());
   afterEach(() => cleanupTestWorkspace());
 
-  test('14.1 write_file creates a file', () => {
-    const result = executeRegistryTool('write_file', { path: 'hello.py', content: 'print("hello")' });
+  test('14.1 write_file creates a file', async () => {
+    const result = await executeRegistryTool('write_file', { path: 'hello.py', content: 'print("hello")' });
     assert.equal(result.error, false);
     const content = fs.readFileSync(path.join(testDir, 'hello.py'), 'utf-8');
     assert.equal(content, 'print("hello")');
   });
 
-  test('14.2 read_file reads back', () => {
+  test('14.2 read_file reads back', async () => {
     fs.writeFileSync(path.join(testDir, 'data.txt'), 'some data', 'utf-8');
-    const result = executeRegistryTool('read_file', { path: 'data.txt' });
+    const result = await executeRegistryTool('read_file', { path: 'data.txt' });
     assert.equal(result.error, false);
     assert.ok(result.result.includes('some data'));
   });
 
-  test('14.3 edit_file replaces text', () => {
+  test('14.3 edit_file replaces text', async () => {
     fs.writeFileSync(path.join(testDir, 'app.py'), 'x = 1\ny = 2\n', 'utf-8');
-    const result = executeRegistryTool('edit_file', { path: 'app.py', oldString: 'x = 1', newString: 'x = 42' });
+    const result = await executeRegistryTool('edit_file', { path: 'app.py', oldString: 'x = 1', newString: 'x = 42' });
     assert.equal(result.error, false);
     const content = fs.readFileSync(path.join(testDir, 'app.py'), 'utf-8');
     assert.ok(content.includes('x = 42'));
     assert.ok(!content.includes('x = 1'));
   });
 
-  test('14.4 list_dir lists files', () => {
+  test('14.4 list_dir lists files', async () => {
     fs.writeFileSync(path.join(testDir, 'a.py'), '', 'utf-8');
     fs.writeFileSync(path.join(testDir, 'b.py'), '', 'utf-8');
-    const result = executeRegistryTool('list_dir', { path: '.' });
+    const result = await executeRegistryTool('list_dir', { path: '.' });
     assert.equal(result.error, false);
     assert.ok(result.result.includes('a.py'));
     assert.ok(result.result.includes('b.py'));
   });
 
-  test('14.5 write_file with nested path creates directories', () => {
-    const result = executeRegistryTool('write_file', { path: 'src/lib/utils.py', content: 'def helper(): pass' });
+  test('14.5 write_file with nested path creates directories', async () => {
+    const result = await executeRegistryTool('write_file', { path: 'src/lib/utils.py', content: 'def helper(): pass' });
     assert.equal(result.error, false);
     assert.ok(fs.existsSync(path.join(testDir, 'src', 'lib', 'utils.py')));
   });
 
-  test('14.6 read_file on nonexistent file returns error', () => {
-    const result = executeRegistryTool('read_file', { path: 'nonexistent.py' });
+  test('14.6 read_file on nonexistent file returns error', async () => {
+    const result = await executeRegistryTool('read_file', { path: 'nonexistent.py' });
     assert.equal(result.error, true);
   });
 
-  test('14.7 edit_file with non-matching oldString returns error', () => {
+  test('14.7 edit_file with non-matching oldString returns error', async () => {
     fs.writeFileSync(path.join(testDir, 'app.py'), 'x = 1\n', 'utf-8');
-    const result = executeRegistryTool('edit_file', { path: 'app.py', oldString: 'not here', newString: 'nope' });
+    const result = await executeRegistryTool('edit_file', { path: 'app.py', oldString: 'not here', newString: 'nope' });
     assert.equal(result.error, true);
   });
 
-  test('14.8 Path traversal blocked on write_file', () => {
-    const result = executeRegistryTool('write_file', { path: '../../evil.py', content: 'hack' });
+  test('14.8 Path traversal blocked on write_file', async () => {
+    const result = await executeRegistryTool('write_file', { path: '../../evil.py', content: 'hack' });
     assert.equal(result.error, true);
     assert.ok(result.result.includes('Security') || result.result.includes('outside workspace'));
   });
 
-  test('14.9 Path traversal blocked on read_file', () => {
-    const result = executeRegistryTool('read_file', { path: '../../../etc/passwd' });
+  test('14.9 Path traversal blocked on read_file', async () => {
+    const result = await executeRegistryTool('read_file', { path: '../../../etc/passwd' });
     assert.equal(result.error, true);
   });
 });
@@ -926,27 +926,27 @@ describe('15. Planning Tools', () => {
   beforeEach(() => setupTestWorkspace());
   afterEach(() => cleanupTestWorkspace());
 
-  test('15.1 think returns acknowledgement', () => {
-    const result = executeRegistryTool('think', { content: 'I need to plan my approach' });
+  test('15.1 think returns acknowledgement', async () => {
+    const result = await executeRegistryTool('think', { content: 'I need to plan my approach' });
     assert.equal(result.error, false);
     assert.ok(result.result.includes('Thought recorded') || result.result.includes('plan'));
   });
 
-  test('15.2 finish returns __FINISH__ prefix', () => {
-    const result = executeRegistryTool('finish', { summary: 'Task complete' });
+  test('15.2 finish returns __FINISH__ prefix', async () => {
+    const result = await executeRegistryTool('finish', { summary: 'Task complete' });
     assert.equal(result.error, false);
     assert.ok(result.result.startsWith('__FINISH__:'));
   });
 
-  test('15.3 update_plan creates/updates plan file', () => {
-    const result = executeRegistryTool('update_plan', { content: '# Plan\n- [ ] Step 1\n- [ ] Step 2' });
+  test('15.3 update_plan creates/updates plan file', async () => {
+    const result = await executeRegistryTool('update_plan', { content: '# Plan\n- [ ] Step 1\n- [ ] Step 2' });
     assert.equal(result.error, false);
     const plan = fs.readFileSync(path.join(testDir, config.planFile), 'utf-8');
     assert.ok(plan.includes('Step 1'));
   });
 
-  test('15.4 add_learning appends to learnings', () => {
-    const result = executeRegistryTool('add_learning', { note: 'Always check imports' });
+  test('15.4 add_learning appends to learnings', async () => {
+    const result = await executeRegistryTool('add_learning', { note: 'Always check imports' });
     assert.equal(result.error, false);
     const learnings = readLearnings();
     assert.ok(learnings.includes('Always check imports'));
@@ -991,29 +991,29 @@ describe('17. Cross-System Integration', () => {
   beforeEach(() => setupTestWorkspace());
   afterEach(() => cleanupTestWorkspace());
 
-  test('17.1 Full write → read → edit → verify cycle', () => {
+  test('17.1 Full write → read → edit → verify cycle', async () => {
     // Write a file
-    let result = executeRegistryTool('write_file', { path: 'app.py', content: 'def greet():\n    return "hello"\n' });
+    let result = await executeRegistryTool('write_file', { path: 'app.py', content: 'def greet():\n    return "hello"\n' });
     assert.equal(result.error, false);
 
     // Read it back
-    result = executeRegistryTool('read_file', { path: 'app.py' });
+    result = await executeRegistryTool('read_file', { path: 'app.py' });
     assert.equal(result.error, false);
     assert.ok(result.result.includes('hello'));
 
     // Edit it
-    result = executeRegistryTool('edit_file', { path: 'app.py', oldString: '"hello"', newString: '"world"' });
+    result = await executeRegistryTool('edit_file', { path: 'app.py', oldString: '"hello"', newString: '"world"' });
     assert.equal(result.error, false);
 
     // Verify the edit
-    result = executeRegistryTool('read_file', { path: 'app.py' });
+    result = await executeRegistryTool('read_file', { path: 'app.py' });
     assert.ok(result.result.includes('"world"'));
     assert.ok(!result.result.includes('"hello"'));
   });
 
-  test('17.2 Write file → run command → check output', () => {
-    executeRegistryTool('write_file', { path: 'test.py', content: 'print("SMOKE OK")' });
-    const result = executeRegistryTool('run_command', { command: 'python3 test.py' });
+  test('17.2 Write file → run command → check output', async () => {
+    await executeRegistryTool('write_file', { path: 'test.py', content: 'print("SMOKE OK")' });
+    const result = await executeRegistryTool('run_command', { command: 'python3 test.py' });
     assert.equal(result.error, false);
     assert.ok(result.result.includes('SMOKE OK'));
   });
@@ -1070,23 +1070,23 @@ describe('17. Cross-System Integration', () => {
     assert.ok(messages[1].content.includes('Plan Status'));
   });
 
-  test('17.5 Duplicate command deduplication', () => {
+  test('17.5 Duplicate command deduplication', async () => {
     // First run should succeed
-    const r1 = executeRegistryTool('run_command', { command: 'mkdir -p result && echo ok' });
+    const r1 = await executeRegistryTool('run_command', { command: 'mkdir -p result && echo ok' });
     assert.equal(r1.error, false);
 
     // Second identical compound command should be skipped
-    const r2 = executeRegistryTool('run_command', { command: 'mkdir -p result && echo ok' });
+    const r2 = await executeRegistryTool('run_command', { command: 'mkdir -p result && echo ok' });
     assert.ok(r2.result.includes('Skipped duplicate') || r2.error === false,
       'Duplicate compound command should be skipped or succeed');
   });
 
-  test('17.6 Glob tool finds files', () => {
+  test('17.6 Glob tool finds files', async () => {
     fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
     fs.writeFileSync(path.join(testDir, 'src', 'a.py'), '', 'utf-8');
     fs.writeFileSync(path.join(testDir, 'src', 'b.py'), '', 'utf-8');
     fs.writeFileSync(path.join(testDir, 'src', 'c.js'), '', 'utf-8');
-    const result = executeRegistryTool('glob', { pattern: '**/*.py' });
+    const result = await executeRegistryTool('glob', { pattern: '**/*.py' });
     assert.equal(result.error, false);
     assert.ok(result.result.includes('a.py'));
     assert.ok(result.result.includes('b.py'));
@@ -1102,16 +1102,16 @@ describe('18. Edge Cases & Regressions', () => {
   beforeEach(() => setupTestWorkspace());
   afterEach(() => cleanupTestWorkspace());
 
-  test('18.1 Empty workspace dir listing works', () => {
-    const result = executeRegistryTool('list_dir', { path: '.' });
+  test('18.1 Empty workspace dir listing works', async () => {
+    const result = await executeRegistryTool('list_dir', { path: '.' });
     assert.equal(result.error, false);
     // Should at least show .agent directory
     assert.ok(result.result.includes('.agent'));
   });
 
-  test('18.2 Write file with unicode content', () => {
+  test('18.2 Write file with unicode content', async () => {
     const content = '# Hello 世界 🌍\ndef greet():\n    return "こんにちは"\n';
-    const result = executeRegistryTool('write_file', { path: 'unicode.py', content });
+    const result = await executeRegistryTool('write_file', { path: 'unicode.py', content });
     assert.equal(result.error, false);
     const readBack = fs.readFileSync(path.join(testDir, 'unicode.py'), 'utf-8');
     assert.ok(readBack.includes('世界'));
@@ -1172,21 +1172,21 @@ describe('18. Edge Cases & Regressions', () => {
     assert.ok(result.missing.includes('command'));
   });
 
-  test('18.9 Edit file with exact match works, duplicate match fails', () => {
+  test('18.9 Edit file with exact match works, duplicate match fails', async () => {
     fs.writeFileSync(path.join(testDir, 'dup.py'), 'x = 1\nx = 1\n', 'utf-8');
-    const result = executeRegistryTool('edit_file', { path: 'dup.py', oldString: 'x = 1', newString: 'x = 2' });
+    const result = await executeRegistryTool('edit_file', { path: 'dup.py', oldString: 'x = 1', newString: 'x = 2' });
     // Should fail because oldString matches twice
     assert.equal(result.error, true);
   });
 
-  test('18.10 Patch tool rejects absolute paths', () => {
+  test('18.10 Patch tool rejects absolute paths', async () => {
     const diff = `--- /etc/passwd
 +++ /etc/passwd
 @@ -1 +1 @@
 -root:x:0:0
 +hacked:x:0:0
 `;
-    const result = executeRegistryTool('patch', { diff });
+    const result = await executeRegistryTool('patch', { diff });
     assert.equal(result.error, true);
     assert.ok(result.result.includes('absolute paths'));
   });

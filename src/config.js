@@ -10,7 +10,7 @@ const MODEL_PROFILES = {
   // Local vLLM models
   'gpt-oss-120b': {
     provider: 'vllm',
-    temperature: 0.15,
+    temperature: 0.7,
     contextWindow: 32000,
     maxOutputTokens: 6144,
     notes: 'Largest local model. Clean code but slow (~10-20s/step). Gets stuck on subtle import issues. Shared server hits 429 rate limits. Use qwen3-coder for speed.',
@@ -105,7 +105,7 @@ function matchProfile(modelId) {
 }
 
 // Resolve profile: explicit AGENT_PROFILE > auto-match from model name > defaults
-const modelId = process.env.AGENT_MODEL || process.env.OPENAI_MODEL || 'gpt-oss-120b';
+const modelId = process.env.AGENT_MODEL || process.env.OPENAI_MODEL || 'Qwen/Qwen3-Coder-30B-A3B-Instruct';
 const explicitProfile = process.env.AGENT_PROFILE ? MODEL_PROFILES[process.env.AGENT_PROFILE] : null;
 const autoProfile = matchProfile(modelId);
 const profile = explicitProfile || autoProfile || {};
@@ -118,7 +118,7 @@ if (profile.noThinking && !process.env.AGENT_NO_THINKING) {
 const config = {
   // ── LLM Provider ──────────────────────────────────────────────
   provider: profile.provider || 'vllm',
-  baseURL: process.env.AGENT_BASE_URL || process.env.OPENAI_BASE_URL || 'http://localhost:8000/v1',
+  baseURL: process.env.AGENT_BASE_URL || process.env.OPENAI_BASE_URL || 'http://172.30.140.143:31254/v1',
   model: modelId,
   apiKey: process.env.AGENT_API_KEY ?? process.env.OPENAI_API_KEY ?? '',
   contextWindow: parseInt(process.env.AGENT_CONTEXT_WINDOW || String(profile.contextWindow || 32000), 10),
@@ -181,6 +181,17 @@ const config = {
   maxToolOutputChars: 400_000,
   maxTerminalLines: 1000,
   maxFileReadLines: 500,
+
+  // ── Browser Automation ──────────────────────────────────────
+  browserEnabled: process.env.AGENT_BROWSER_ENABLED !== 'false',
+  browserHeadless: process.env.AGENT_BROWSER_HEADLESS === 'true',
+  browserAllowedDomains: process.env.AGENT_BROWSER_ALLOWED_DOMAINS || '*',
+  browserBlockedDomains: process.env.AGENT_BROWSER_BLOCKED_DOMAINS ?? 'localhost,127.0.0.1,169.254.*,10.*,172.16.*,192.168.*',
+  browserTimeout: parseInt(process.env.AGENT_BROWSER_TIMEOUT || '30000', 10),
+  browserMaxPages: parseInt(process.env.AGENT_BROWSER_MAX_PAGES || '5', 10),
+  browserViewportWidth: parseInt(process.env.AGENT_BROWSER_VIEWPORT_WIDTH || '1280', 10),
+  browserViewportHeight: parseInt(process.env.AGENT_BROWSER_VIEWPORT_HEIGHT || '720', 10),
+  browserScreenshotDir: '.agent/browser',
 };
 
 export default config;

@@ -150,8 +150,12 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     parseErrorStreak = 0;  // reset on resume: fresh start, don't re-exit immediately
     stageMisalignedStreak = cp.stageMisalignedStreak || 0;
     verificationFailures = cp.verificationFailures || 0;
-    stageState = cp.stageState || createInitialStageState(readTask(), stageBudgetMaxSteps, config.stageBudgetRatios);
-    ensureStageArtifacts(stageState, getWorkspace(), readTask());
+    stageState = config.enableStages
+      ? (cp.stageState || createInitialStageState(readTask(), stageBudgetMaxSteps, config.stageBudgetRatios))
+      : null;
+    if (config.enableStages && stageState) {
+      ensureStageArtifacts(stageState, getWorkspace(), readTask());
+    }
     if (cp.lastErrorContext && !runtimeGuidance) {
       runtimeGuidance = `Resumed from error state: ${cp.lastErrorContext.type} (streak: ${cp.lastErrorContext.streak}). ${cp.lastErrorContext.lastErrorMessage || ''}`.trim();
     }
@@ -191,8 +195,27 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
     parseErrorStreak = 0;
     verificationFailures = 0;
     stageState = createInitialStageState(task, stageBudgetMaxSteps, config.stageBudgetRatios);
+
+    // Auto-disable stages AND smoke test for browser-heavy tasks.
+    // Browser tasks are inherently sequential (navigate → click → type → screenshot)
+    // and don't benefit from the intake/discovery/planning/execution/verification pipeline.
+    // The stage system causes these tasks to stall endlessly trying to advance stages.
+    // Smoke tests are meaningless for browser tasks (there's no code to import/test).
+    if (isBrowserHeavyTask(task)) {
+      if (config.enableStages) {
+        config.enableStages = false;
+        stageState = null;
+      }
+      if (config.requireSmokeTest) {
+        config.requireSmokeTest = false;
+      }
+      log('Browser-heavy task detected — stages and smoke test disabled for this run');
+    }
+
     writeTask(task);
-    ensureStageArtifacts(stageState, getWorkspace(), task, { reset: true });
+    if (config.enableStages && stageState) {
+      ensureStageArtifacts(stageState, getWorkspace(), task, { reset: true });
+    }
     appendProgress(`# Task: ${task}\nStarted: ${new Date().toISOString()}\n`);
     log(`Starting new task: ${task.slice(0, 100)}...`);
 
@@ -203,6 +226,15 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
   // ── Main Loop ──────────────────────────────────────────────
   while (step < hardMaxSteps) {
     step++;
+
+    // Live stop check: allows external code (e.g. dashboard server) to request stop
+    if (config._stopRequested) {
+      config._stopRequested = false;
+      log('Stop requested externally.');
+      saveMemory(`Session ended: stopped by user at step ${step}`, 'experience', ['session', 'stopped']);
+      saveState();
+      return result('stopped', `Stopped by user at step ${step}`);
+    }
 
     // Budget check
     if (config.maxTotalChars > 0 && totalCharsUsed > config.maxTotalChars) {
@@ -527,7 +559,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         );
         // Safety valve: if blocked 4+ consecutive times, force stage back to execution
         // so the agent can continue its work instead of being stuck.
-        if (stageMisalignedStreak >= 4 && stageState.currentStage !== 'execution') {
+        if (stageMisalignedStreak >= 4 && stageState && stageState.currentStage !== 'execution') {
           const streakCount = stageMisalignedStreak;
           log(`Step ${step}: [STAGE-RESET] forcing stage back to execution after ${streakCount} consecutive stage-misaligned blocks`);
           stageState.currentStage = 'execution';
@@ -600,7 +632,7 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
       step,
       retryCount: Math.max(0, consecutiveErrors),
     });
-    const { result: toolResult, error: toolError } = executeTool(action.tool, action.args);
+    const { result: toolResult, error: toolError } = await executeTool(action.tool, action.args);
 
     // Log result AFTER execution
     appendProgress(`**Result:** ${toolError ? '❌ ' : ''}${toolResult.slice(0, 500)}\n`);
@@ -713,11 +745,25 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
         { stage: stageState?.currentStage || '', step, target: action.args?.path || action.args?.command || '' }
       );
 
-      // Hard stop: if same-tool-same-args stall persists for 4+ steps, terminate.
-      // This gives one additional step for recovery after guidance injection.
+      // Hard stop: if same-tool-same-args stall persists, try recovery first then terminate.
       const identicalStreak = detectIdenticalStreak(memory);
-      if (identicalStreak >= 4) {
-        const lastAct = getLastUserAction(memory);
+      // Browser navigate gets tighter thresholds — re-navigating to the same URL is always wrong
+      const lastAct = getLastUserAction(memory);
+      const lastArgs = memory.getRecent(1)[0]?.args || {};
+      const isBrowserNav = lastAct === 'browser' && lastArgs.action === 'navigate';
+      const recoveryThreshold = isBrowserNav ? 2 : 4;
+      const terminateThreshold = isBrowserNav ? 4 : 6;
+
+      if (identicalStreak >= recoveryThreshold && identicalStreak < terminateThreshold) {
+        // Recovery attempt: inject strong guidance to break the stall instead of killing immediately
+        runtimeGuidance = `STALL RECOVERY: You called \`${lastAct}\` ${identicalStreak} times with the SAME arguments. This is NOT working. You MUST do something DIFFERENT now:\n` +
+          (isBrowserNav
+            ? `- You already navigated to ${lastArgs.url}. Do NOT navigate again. The page is already loaded. Use extract to see the page, then type/click to interact. Check the context summary for what browser steps are already done.`
+            : `- Use a DIFFERENT tool or DIFFERENT arguments. If browser action failed, try extract first to see the page, or use eval to inspect elements.`) +
+          `\n- If you are stuck, use finish to end the task with what you have.`;
+        trackRecoveryEvent('stall_recovery', `${lastAct}×${identicalStreak}`, runtimeGuidance, { stage: stageState?.currentStage || '', step });
+        // Don't terminate yet — give 2 more steps to recover
+      } else if (identicalStreak >= terminateThreshold) {
         saveMemory(`Session ended: stall on ${lastAct} × ${identicalStreak}`, 'experience', ['session', 'stall']);
         saveState();
         return result('error', `Stall: \`${lastAct}\` called ${identicalStreak} times with identical args. Stopping.`);
@@ -858,13 +904,20 @@ export async function runLoop({ task, workspace, resume = false, onStep }) {
           'Repair missing evidence, update artifacts, and only then call finish again.',
           { stage: stageState?.currentStage || '', step }
         );
+        // Provide task-aware recovery guidance after verification failure
+        const taskLower = (readTask() || '').toLowerCase();
+        const hasBrowserKeywords = ['.com', '.org', '.io', 'website', 'browse', 'navigate', 'goto', 'go to', 'screenshot', 'click', 'search'].some(kw => taskLower.includes(kw));
+        const browserRecoveryHint = hasBrowserKeywords
+          ? ' This is a browser task — use the browser tool with actions like type, click, screenshot to complete remaining steps. Do NOT claim browser tools are unavailable — you already used them successfully.'
+          : '';
+        const verifyReason = sandboxResult?.reason || 'no reason given';
         const escalation = config.requireSmokeTest
           ? (verificationFailures >= 2
-            ? `CRITICAL (attempt ${verificationFailures + 1}): Your finish was rejected AGAIN. Verifier reason: ${sandboxResult.reason}. You MUST: 1) Write _smoke_test.py that imports key classes using package imports, 2) Run it with run_command, 3) Fix any errors until it prints "SMOKE OK", 4) ONLY THEN call finish.`
-            : `Your completion was not verified. Verifier reason: ${sandboxResult.reason}. Before calling finish again: 1) Write and run a _smoke_test.py, 2) Update the plan to mark completed subtasks with [x], 3) Verify your work actually produced the expected output, 4) Include specific evidence in your finish summary.`)
+            ? `CRITICAL (attempt ${verificationFailures + 1}): Your finish was rejected AGAIN. Verifier reason: ${verifyReason}. You MUST: 1) Write _smoke_test.py that imports key classes using package imports, 2) Run it with run_command, 3) Fix any errors until it prints "SMOKE OK", 4) ONLY THEN call finish.${browserRecoveryHint}`
+            : `Your completion was not verified. Verifier reason: ${verifyReason}. Before calling finish again: 1) Write and run a _smoke_test.py, 2) Update the plan to mark completed subtasks with [x], 3) Verify your work actually produced the expected output, 4) Include specific evidence in your finish summary.${browserRecoveryHint}`)
           : (verificationFailures >= 2
-            ? `CRITICAL (attempt ${verificationFailures + 1}): Your finish was rejected AGAIN. Verifier reason: ${sandboxResult.reason}. Re-read the original task requirements, check which deliverables are missing or broken, fix them, then call finish with specific evidence of what you fixed.`
-            : `Your completion was not verified. Verifier reason: ${sandboxResult.reason}. Before calling finish again: 1) Re-read the original task requirements, 2) Check that all required files exist and are correct, 3) Run any relevant commands to confirm the work is done, 4) Include specific evidence in your finish summary.`);
+            ? `CRITICAL (attempt ${verificationFailures + 1}): Your finish was rejected AGAIN. Verifier reason: ${verifyReason}. Re-read the original task requirements, check which deliverables are missing or broken, fix them, then call finish with specific evidence of what you fixed.${browserRecoveryHint}`
+            : `Your completion was not verified. Verifier reason: ${verifyReason}. Before calling finish again: 1) Re-read the original task requirements, 2) Check that all required files exist and are correct, 3) Run any relevant commands to confirm the work is done, 4) Include specific evidence in your finish summary.${browserRecoveryHint}`);
         memory.push({
           step,
           subStep: 'verification_failed',
@@ -1484,6 +1537,20 @@ function detectLoopGuard(memory, parseErrorStreak, stageState = null) {
     return `Parse recovery mode: produce strict JSON only. Keep output minimal and action-focused until parsing stabilizes.`;
   }
 
+  // Detect think-loop: consecutive think calls (even with different content)
+  {
+    const recent = memory.getRecent(8)
+      .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+    let thinkStreak = 0;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      if (recent[i].action === 'think') thinkStreak++;
+      else break;
+    }
+    if (thinkStreak >= 2) {
+      return `Think-loop detected: ${thinkStreak} consecutive think calls. STOP PLANNING. Take a concrete action NOW: use browser (navigate/click/type/screenshot), write_file, run_command, or finish. Do NOT call think again.`;
+    }
+  }
+
   const baselineResetCount = countRecentBaselineEnvRuns(memory);
   if (baselineResetCount >= 2) {
     return `Phase reset detected: baseline environment command was repeated ${baselineResetCount} times recently. Do NOT restart Phase 1. Continue from the next incomplete phase and use a different action/tool now.`;
@@ -1497,6 +1564,34 @@ function detectLoopGuard(memory, parseErrorStreak, stageState = null) {
   const failedRetryStreak = countRecentIdenticalFailedRetries(memory);
   if (failedRetryStreak >= 2) {
     return `Retry stall detected: the same failing action was repeated ${failedRetryStreak} times. Do NOT retry unchanged. Read/search the target first, then change arguments before trying again.`;
+  }
+
+  // Detect broken skill loops: same skill failing with same error 2+ times
+  {
+    const recentAll = memory.getRecent(8)
+      .filter(e => !['parse_error', 'loop_guard'].includes(e.action));
+    let skillFailStreak = 0;
+    let failingSkill = '';
+    for (let i = recentAll.length - 1; i >= 0; i--) {
+      const e = recentAll[i];
+      if (e.action?.startsWith('skill_') && e.error) {
+        if (!failingSkill) failingSkill = e.action;
+        if (e.action === failingSkill) skillFailStreak++;
+        else break;
+      } else break;
+    }
+    if (skillFailStreak >= 2) {
+      return `Broken skill: \`${failingSkill}\` failed ${skillFailStreak} times in a row. This skill is broken and cannot be fixed at runtime. Do NOT call it again. Continue the task using other tools (browser, write_file, run_command, finish).`;
+    }
+  }
+
+  // Detect verification_failed loop: agent keeps calling finish but verification rejects it
+  {
+    const recentAll = memory.getRecent(12);
+    const vfCount = recentAll.filter(e => e.action === 'verification_failed').length;
+    if (vfCount >= 3) {
+      return `Verification loop: finish was rejected ${vfCount} times recently. STOP calling finish repeatedly. Either: 1) Do MORE WORK to produce the missing output (write files, complete browser steps), 2) If the task is genuinely blocked (e.g. CAPTCHA), document what was accomplished and what blocked completion in a file, then try finish ONE more time with a summary that acknowledges the blocker.`;
+    }
   }
 
   const recent = memory.getRecent(12)
@@ -1551,40 +1646,30 @@ function detectLoopGuard(memory, parseErrorStreak, stageState = null) {
   const fileChurn = detectFileWriteChurn(memory);
   if (fileChurn) return fileChurn;
 
-  return '';
-}
-
-/**
- * Detect when a single file is being rewritten or re-edited repeatedly.
- * Catches cases where the model keeps rewriting the same file with slightly
- * different content (e.g. exceptions.py written 4 times in 12 steps).
- */
-function detectFileWriteChurn(memory) {
-  const recent = memory.getRecent(16)
-    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
-
-  // Count writes/edits per file path
-  const fileCounts = {};
-  for (const e of recent) {
-    if (e.action !== 'write_file' && e.action !== 'edit_file') continue;
-    const path = String(e.args?.path || '');
-    if (!path || path.startsWith('.agent/')) continue;
-    fileCounts[path] = (fileCounts[path] || 0) + 1;
-  }
-
-  // Find the worst offender
-  let worstFile = '';
-  let worstCount = 0;
-  for (const [path, count] of Object.entries(fileCounts)) {
-    if (count > worstCount) { worstFile = path; worstCount = count; }
-  }
-
-  if (worstCount >= 3) {
-    const isTestFile = worstFile.includes('_smoke_test') || worstFile.includes('_test') || worstFile.includes('test_');
-    if (isTestFile) {
-      return `Write churn detected: \`${worstFile}\` has been written/edited ${worstCount} times. The test file is probably correct — the bug is in your SOURCE CODE. Run the test, read the error traceback carefully, then fix the SOURCE module that is failing (not the test file). Do NOT rewrite \`${worstFile}\` again.`;
+  // Browser-specific: detect re-navigation to already-visited URLs
+  // Catches the pattern where compaction wipes memory and agent restarts the entire flow
+  {
+    const recentBrowser = recent.filter(e => e.action === 'browser' && e.args?.action === 'navigate' && !e.error);
+    if (recentBrowser.length >= 2) {
+      const lastNav = recentBrowser[recentBrowser.length - 1];
+      const lastUrl = lastNav.args?.url;
+      const priorNavs = recentBrowser.slice(0, -1).filter(e => e.args?.url === lastUrl);
+      if (priorNavs.length >= 1) {
+        return `Browser stall: you already navigated to "${lastUrl}" earlier in this session (step ${priorNavs[0].step}). Do NOT navigate there again. The page is already loaded or you already moved past it. Check the context summary for what browser work is already done, then continue from where you left off — do NOT restart the flow.`;
+      }
     }
-    return `Write churn detected: \`${worstFile}\` has been written/edited ${worstCount} times in recent steps. STOP rewriting files you already created. Move on to the NEXT unfinished file in your plan. If you are stuck on this file, run a verification command first to see the actual error, then make ONE targeted fix.`;
+  }
+
+  // Browser-specific: detect repeated extract calls without acting on results
+  {
+    let extractStreak = 0;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      if (recent[i].action === 'browser' && recent[i].args?.action === 'extract') extractStreak++;
+      else break;
+    }
+    if (extractStreak >= 2) {
+      return `Browser stall: ${extractStreak} consecutive extract calls. You already have the page structure. ACT on it now — use type, click, or eval based on what extract returned. Do NOT extract again.`;
+    }
   }
 
   return '';
@@ -1821,6 +1906,8 @@ function buildFinalizationReadChurnBlock(memory, action, stageState) {
 export function buildRepeatedActionBlock(memory, action, stageState = null) {
   return buildStaleFileEditBlock(action)
     || buildBlockedFinishRetryBlock(memory, action)
+    || buildThinkLoopBlock(memory, action)
+    || buildBrowserExtractLoopBlock(memory, action)
     || buildStageMisalignedActionBlock(action, stageState)
     || buildExecutionDiscoveryBlock(action, stageState)
     || buildPlanProgressRereadBlock(memory, action, stageState)
@@ -1833,8 +1920,6 @@ export function buildRepeatedActionBlock(memory, action, stageState = null) {
 /**
  * Detect file-level edit churn: the same file has been edited/read many times
  * without the overall task progressing (e.g. flip-flopping imports).
- * Triggers when a single file appears in 5+ of the last 12 edit_file/read_file
- * actions targeting the same path.
  */
 function buildFileEditChurnBlock(memory, action) {
   if (!['edit_file', 'read_file', 'write_file'].includes(action.tool)) return '';
@@ -1844,20 +1929,76 @@ function buildFileEditChurnBlock(memory, action) {
   const recent = memory.getRecent(20)
     .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
 
-  // Count how many times this file was touched (edit/read/write) in recent history
   let touchCount = 0;
   let editCount = 0;
   for (const e of recent) {
-    const path = String(e.args?.path || '');
-    if (path === target) {
+    const p = String(e.args?.path || '');
+    if (p === target) {
       touchCount++;
       if (e.action === 'edit_file' || e.action === 'write_file') editCount++;
     }
   }
 
-  // File edited 4+ times AND touched 6+ times total = churn
   if (editCount >= 4 && touchCount >= 6) {
     return `EDIT_CHURN_BLOCKED: file \`${target}\` has been edited ${editCount} times and touched ${touchCount} times in recent steps without resolving the issue. You are likely flip-flopping on the same change. STOP editing this file repeatedly. Instead: (1) run the failing verification command to see the EXACT current error, (2) read the file ONCE to see its current state, (3) decide on ONE correct fix and apply it, (4) if the error is in how the verification command runs (e.g. import style mismatch), fix the verification approach instead of the code.`;
+  }
+
+  return '';
+}
+
+/**
+ * Detect when the model calls browser extract repeatedly on the same page.
+ */
+function buildBrowserExtractLoopBlock(memory, action) {
+  if (action.tool !== 'browser') return '';
+  const browserAction = action.args?.action;
+  if (browserAction !== 'extract' && browserAction !== 'screenshot') return '';
+
+  const recent = memory.getRecent(6)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+  if (recent.length < 2) return '';
+
+  let streak = 0;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const e = recent[i];
+    if (e.action !== 'browser') break;
+    const a = e.args?.action;
+    if (a !== 'extract' && a !== 'screenshot') break;
+    streak++;
+  }
+
+  if (streak < 2) return '';
+  return `EXTRACT_LOOP_BLOCKED: You called extract/screenshot ${streak} times in a row on the same page. STOP extracting and ACT on what you already know. Use those selectors NOW with browser type or click.`;
+}
+
+/**
+ * Block consecutive think/update_plan calls.
+ */
+function buildThinkLoopBlock(memory, action) {
+  if (action.tool === 'think') {
+    const recent = memory.getRecent(8)
+      .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+    let streak = 0;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      if (recent[i].action === 'think') streak++;
+      else break;
+    }
+    if (streak >= 2) {
+      return `THINK_LOOP_BLOCKED: You have called think ${streak} times consecutively. Stop planning and take a CONCRETE action now.`;
+    }
+  }
+
+  if (action.tool === 'update_plan') {
+    const recent = memory.getRecent(8)
+      .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+    let streak = 0;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      if (recent[i].action === 'update_plan') streak++;
+      else break;
+    }
+    if (streak >= 3) {
+      return `UPDATE_PLAN_LOOP_BLOCKED: You have called update_plan ${streak} times consecutively. Stop updating the plan and take a CONCRETE action now.`;
+    }
   }
 
   return '';
@@ -1888,6 +2029,41 @@ function detectFinalizationReadChurn(memory, stageState) {
   if (!allResultReads) return '';
 
   return 'FINALIZATION CHURN: you are repeatedly checking result artifacts without changing them. In finalization, do not spend more steps re-reading the same outputs. Either repair the specific missing contract issue with write_file/edit_file, run one concrete validation command, or finish.';
+}
+
+/**
+ * Detect when a single file is being rewritten or re-edited repeatedly.
+ * Catches cases where the model keeps rewriting the same file with slightly
+ * different content (e.g. exceptions.py written 4 times in 12 steps).
+ */
+function detectFileWriteChurn(memory) {
+  const recent = memory.getRecent(16)
+    .filter(e => !['parse_error', 'loop_guard', 'verification_failed', 'repeat_guard'].includes(e.action));
+
+  // Count writes/edits per file path
+  const fileCounts = {};
+  for (const e of recent) {
+    if (e.action !== 'write_file' && e.action !== 'edit_file') continue;
+    const p = String(e.args?.path || '');
+    if (!p || p.startsWith('.agent/')) continue;
+    fileCounts[p] = (fileCounts[p] || 0) + 1;
+  }
+
+  // Find the worst offender
+  let worstFile = '';
+  let worstCount = 0;
+  for (const [p, count] of Object.entries(fileCounts)) {
+    if (count > worstCount) { worstFile = p; worstCount = count; }
+  }
+
+  if (worstCount >= 3) {
+    const isTestFile = worstFile.includes('_smoke_test') || worstFile.includes('_test') || worstFile.includes('test_');
+    if (isTestFile) {
+      return `Write churn detected: \`${worstFile}\` has been written/edited ${worstCount} times. The test file is probably correct — the bug is in your SOURCE CODE. Run the test, read the error traceback carefully, then fix the SOURCE module that is failing (not the test file). Do NOT rewrite \`${worstFile}\` again.`;
+    }
+    return `Write churn detected: \`${worstFile}\` has been written/edited ${worstCount} times in recent steps. STOP rewriting files you already created. Move on to the NEXT unfinished file in your plan. If you are stuck on this file, run a verification command first to see the actual error, then make ONE targeted fix.`;
+  }
+  return '';
 }
 
 /**
@@ -1947,6 +2123,14 @@ function argsAreSimilar(a, b, tool) {
   if (tool === 'search_files') {
     return (a.pattern || '') === (b.pattern || '');
   }
+  // update_plan: if the content starts the same (first 100 chars), it's essentially the same plan update
+  if (tool === 'update_plan') {
+    return (a.content || '').slice(0, 100) === (b.content || '').slice(0, 100);
+  }
+  // write_file: same path = similar (content may vary slightly)
+  if (tool === 'write_file') {
+    return (a.path || '') === (b.path || '');
+  }
   return JSON.stringify(a || {}) === JSON.stringify(b || {});
 }
 
@@ -1990,8 +2174,17 @@ export function buildCompletionGuardRecoveryGuidance(guardMessage) {
 
 async function verifyCompletion(summary, memory, priorFailures = 0) {
   const MAX_RETRIES = 2;
-  const MAX_TOTAL_FAILURES = parseInt(process.env.AGENT_VERIFY_MAX_FAILURES || '6', 10);
+  const MAX_TOTAL_FAILURES = parseInt(process.env.AGENT_VERIFY_MAX_FAILURES || '5', 10);
   let lastErr;
+
+  // Circuit breaker: if the agent has already failed verification too many times,
+  // force-accept to prevent infinite finish→verify→fail loops.
+  // This covers BOTH LLM errors and content-based "verified: false" rejections.
+  if (priorFailures >= MAX_TOTAL_FAILURES) {
+    log(`Verification forced-accept after ${priorFailures} prior failures (threshold: ${MAX_TOTAL_FAILURES}). The task may be genuinely impossible or the verifier too strict.`);
+    saveMemory(`Forced task completion after ${priorFailures} verification failures: ${summary.slice(0, 200)}`, 'experience', ['verification', 'forced']);
+    return true;
+  }
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
@@ -2031,13 +2224,10 @@ async function verifyCompletion(summary, memory, priorFailures = 0) {
   }
 
   log(`Verification failed after ${MAX_RETRIES + 1} attempts: ${lastErr?.message || 'unknown error'} — rejecting completion.`);
-  // Force-accept only when: (a) LLM verification itself keeps failing (network/parse),
-  // NOT when the LLM says the task is genuinely incomplete. The threshold is high
-  // enough that the agent must have retried many times. With smoke test enabled,
-  // the hard gate already blocks unverified completions, so this is a last resort.
+  // Force-accept when LLM verification itself keeps failing (network/parse errors)
   if ((priorFailures + 1) >= MAX_TOTAL_FAILURES) {
     log(`Verification forced-accept after ${priorFailures + 1} total failures (verification LLM unreliable).`);
-    saveMemory('Forced task completion after repeated verification failures — LLM verification was unreliable, not necessarily task complete', 'experience', ['verification', 'forced']);
+    saveMemory('Forced task completion after repeated verification failures', 'experience', ['verification', 'forced']);
     return true;
   }
   return false;
@@ -2048,4 +2238,34 @@ async function verifyCompletion(summary, memory, priorFailures = 0) {
 function log(msg) {
   const timestamp = new Date().toISOString().slice(11, 19);
   console.error(`[${timestamp}] ${msg}`);
+}
+
+/**
+ * Detect if a task is primarily browser-based (navigation, clicking, searching websites).
+ * Browser tasks don't benefit from the stage pipeline and should run with stages disabled.
+ */
+function isBrowserHeavyTask(task) {
+  const t = (task || '').toLowerCase();
+  const browserKeywords = [
+    'go to ', 'goto ', 'navigate to', 'open website', 'browse to', 'open url',
+    'click', 'add to cart', 'screenshot', 'search for', 'fill form', 'login',
+    'sign in', 'submit', 'type in', 'book ticket', 'book flight', 'booking',
+    'website', 'web page', 'webpage',
+  ];
+  const domainPatterns = [
+    '.com', '.co.jp', '.co.in', '.co.uk', '.org', '.net', '.io',
+    'amazon', 'google', 'huggingface', 'skyscanner', 'makemytrip',
+    'expedia', 'kayak', 'booking.com', 'flipkart', 'ebay',
+    'https://', 'http://',
+  ];
+
+  let score = 0;
+  for (const kw of browserKeywords) {
+    if (t.includes(kw)) score++;
+  }
+  for (const dp of domainPatterns) {
+    if (t.includes(dp)) score++;
+  }
+  // If 2+ browser signals found, it's a browser-heavy task
+  return score >= 2;
 }

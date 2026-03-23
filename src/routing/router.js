@@ -79,10 +79,26 @@ const KEYWORD_WEIGHTS = {
     ['define skill',    2], ['register skill', 2],
     ['skill',           1], ['capability',     1], ['plugin',      1],
   ],
+
+  browser: [
+    ['open website',    4], ['browse to',       4], ['open url',        4],
+    ['click button',    4], ['click on',        3], ['fill form',       3],
+    ['fill the',        3], ['fill in',         3], ['login form',      3],
+    ['type into',       3], ['screenshot',      3], ['scrape',          3],
+    ['browser',         3], ['web page',        3], ['webpage',         3],
+    ['navigate to',     3], ['login to',        3], ['submit form',     3],
+    ['go to ',          3], ['goto ',           3], ['goto ',           3],
+    ['extract from page', 3], ['page content',  2], ['dom',             2],
+    ['selector',        2], ['element',         2], ['scroll page',     2],
+    ['website',         2], ['web site',        2], ['interact with',   2],
+    ['login',           2], ['form',            1], ['automate',        1],
+    ['interact',        1], ['click',           2], ['.com',            2],
+    ['.org',            1], ['.net',            1], ['.io',             1],
+  ],
 };
 
 // Tie-break order when scores are equal (lower index = higher preference).
-const FALLBACK_PRIORITY = ['planning', 'filesystem', 'execution', 'memory', 'identity', 'skills'];
+const FALLBACK_PRIORITY = ['planning', 'filesystem', 'execution', 'browser', 'memory', 'identity', 'skills'];
 
 // ── Rule table ─────────────────────────────────────────────────────────────────
 //
@@ -94,7 +110,14 @@ function applyRules(task, lastStep, stepIndex) {
   const t = task.toLowerCase();
 
   // Rule 1 — very first step: plan before acting
-  if (stepIndex === 0) return 'planning';
+  // Exception: if the task has very strong browser signals, route directly to
+  // browser so the model sees the browser tool immediately and doesn't
+  // hallucinate that browser tools are unavailable.
+  if (stepIndex === 0) {
+    const browserScore = scoreSingleCategory(task, 'browser');
+    if (browserScore >= 6) return 'browser';
+    return 'planning';
+  }
 
   // Rule 2 — previous step was a hard error on an execution tool → re-route to planning
   if (lastStep?.error && getToolCategory(lastStep.action) === 'execution') {
@@ -120,6 +143,19 @@ function applyRules(task, lastStep, stepIndex) {
     return winner;
   }
 
+  // Rule — browser session stickiness: stay in browser if last step was browser
+  if (lastStep && !lastStep.error && getToolCategory(lastStep.action) === 'browser') {
+    return 'browser';
+  }
+
+  // Rule — browser recovery: if the task has strong browser signals and a verification
+  // just failed (finish was premature), route back to browser so the model sees browser
+  // tools and can continue the multi-step web interaction.
+  if (lastStep?.error && (lastStep.action === 'verification_failed' || lastStep.action === 'finish')) {
+    const browserScore = scoreSingleCategory(task, 'browser');
+    if (browserScore >= 4) return 'browser';
+  }
+
   // Rule 4 — explicit finish/done signals bypass routing
   if (/\b(finish|done|completed?|all done)\b/.test(t)) return 'planning';
 
@@ -143,6 +179,18 @@ function scoreTask(task) {
     }
   }
   return scores;
+}
+
+/** Score a single category without computing all others. */
+function scoreSingleCategory(task, category) {
+  const lower = task.toLowerCase();
+  const pairs = KEYWORD_WEIGHTS[category];
+  if (!pairs) return 0;
+  let score = 0;
+  for (const [keyword, weight] of pairs) {
+    if (lower.includes(keyword)) score += weight;
+  }
+  return score;
 }
 
 function pickWinner(scores) {

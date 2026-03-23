@@ -265,6 +265,7 @@ You have NOT lost any files or progress — only the detailed step-by-step memor
 The summary above is reference material only.
 Do NOT summarize the work history back to the user or narrate the context.
 Do NOT describe the runtime anchor in prose.
+If the previous session involved browser automation, the browser state has been lost. Re-navigate to the last URL and re-establish any required authentication.
 Your very next response must be one valid JSON tool call that advances the current task.`;
 }
 

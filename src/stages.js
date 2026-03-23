@@ -17,12 +17,12 @@ const DEFAULT_BUDGET_RATIOS = {
 };
 
 export const STAGE_TOOL_ALLOWLIST = {
-  intake: ['read_file', 'list_dir', 'think', 'write_file', 'save_memory', 'finish'],
-  discovery: ['read_file', 'list_dir', 'search_files', 'glob', 'run_command', 'think', 'write_file', 'finish'],
-  planning: ['think', 'update_plan', 'todowrite', 'todoread', 'save_memory', 'write_file', 'read_file', 'list_dir', 'run_command', 'finish'],
+  intake: ['read_file', 'list_dir', 'think', 'write_file', 'save_memory', 'finish', 'browser'],
+  discovery: ['read_file', 'list_dir', 'search_files', 'glob', 'run_command', 'think', 'write_file', 'finish', 'browser'],
+  planning: ['think', 'update_plan', 'todowrite', 'todoread', 'save_memory', 'write_file', 'read_file', 'list_dir', 'run_command', 'finish', 'browser'],
   execution: null,
-  verification: ['run_command', 'read_file', 'search_files', 'lsp', 'write_file', 'edit_file', 'think', 'finish'],
-  finalization: ['write_file', 'edit_file', 'read_file', 'run_command', 'finish', 'think'],
+  verification: ['run_command', 'read_file', 'search_files', 'lsp', 'write_file', 'edit_file', 'think', 'finish', 'browser'],
+  finalization: ['write_file', 'edit_file', 'read_file', 'run_command', 'finish', 'think', 'browser'],
 };
 
 function parseRequiredOutputs(taskText) {

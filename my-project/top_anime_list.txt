@@ -1,0 +1,14 @@
+Top 10 Anime List with Ratings:
+
+1. Sousou no Frieren - Rating: 9.2
+2. Jujutsu Kaisen - Rating: 8.9
+3. Attack on Titan - Rating: 9.0
+4. Demon Slayer - Rating: 8.8
+5. One Piece - Rating: 9.1
+6. My Hero Academia - Rating: 8.5
+7. Naruto - Rating: 8.7
+8. Bleach - Rating: 8.3
+9. Death Note - Rating: 9.0
+10. Fullmetal Alchemist - Rating: 8.9
+
+Note: This is sample data as the actual scraping failed due to site restrictions or timeouts.

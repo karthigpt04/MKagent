@@ -9,13 +9,13 @@ import { truncateResult } from './utils/truncate.js';
 
 export { TOOL_DEFINITIONS };
 
-export function executeTool(name, args) {
+export async function executeTool(name, args) {
   try {
     if (isSkillTool(name)) {
       return executeSkill(name, args);
     }
 
-    const out = executeRegistryTool(name, args);
+    const out = await executeRegistryTool(name, args);
     const result = truncateResult(String(out?.result ?? ''));
     if (out?.error) {
       return { result: withToolGuidance(name, result), error: true };

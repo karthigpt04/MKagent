@@ -77,6 +77,22 @@ Exact names only — the model may not see all categories on every step:
 - **Plan/Finish**: \`think\`, \`finish\`, \`update_plan\`, \`todowrite\`, \`todoread\`, \`add_learning\`
 - **Memory**: \`save_memory\`, \`search_memory\`
 - **Web**: \`webfetch\`, \`websearch\`, \`lsp\`
+- **Browser**: \`browser\` — 19 actions: navigate, click, type, screenshot, extract, scroll, select (native HTML), selectOption (custom dropdowns), wait, waitForText (wait for text content), eval, keyboard (Tab/Escape/Ctrl+A), hover (mouse over), dialog (handle JS alerts), upload (file input), forward, back, close, tabs.
+  **CRITICAL browser rules:**
+  - The browser starts on about:blank. You MUST navigate first before any other action.
+  - Execute ONE action per step in this order: navigate → extract (to see selectors) → type/click → screenshot.
+  - NEVER try to click or type before navigating to the page.
+  - NEVER call extract more than once on the same page. After one extract, ACT on what you found — type into a field, click a button, etc.
+  - extract shows form fields with their CSS selectors (e.g. selector="#ap_email"). Use those selectors directly with type or click.
+  - For login/sign-in forms: extract the page, find the email/password field selectors, then type into them.
+  - If search by typing fails, use direct URL: \`site.com/s?k=query\`
+  - When selectors fail, use extract (no selector) to see the page structure, then try eval with broader selectors.
+  - To find product links on search pages, use eval: \`Array.from(document.querySelectorAll('h2 a[href*="/dp/"]')).map((a,i)=>\`\${i+1}. \${a.textContent.trim()} -> \${a.href}\`).slice(0,10).join('\\n')\`
+    If that returns empty, try: \`Array.from(document.querySelectorAll('a[href*="/dp/"]')).map((a,i)=>\`\${i+1}. \${a.textContent.trim().slice(0,80)} -> \${a.href}\`).slice(0,10).join('\\n')\`
+    Then navigate directly to the URL of the product you want.
+  - Do NOT use :nth-of-type or :nth-child selectors — they are unreliable on complex pages.
+  - Do NOT keep retrying the same eval selector if it returns empty. Try different selectors or use extract to understand the page DOM.
+  - After completing browser work, use write_file to save results, then finish.
 - **Skills**: \`create_skill\`
 
 ## Tool Usage Examples (use EXACTLY these argument names)
